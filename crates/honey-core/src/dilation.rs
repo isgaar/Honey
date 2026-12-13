@@ -14,6 +14,24 @@ pub enum DesktopProfile {
     Kde,
 }
 
+/// Quartz font smoothing as a geometric outline dilation, in device pixels per side.
+///
+/// CoreGraphics applies `CGContextSetFontDilation` in device space: every contour edge moves
+/// outwards by a constant distance before the coverage mask is computed. Partially covered edge
+/// pixels therefore gain an almost constant amount of coverage, while fully covered pixels and
+/// untouched background stay intact (no halo). Calibrated against the quartzFree measurement of
+/// Helvetica 'e' at 16 px on macOS Sequoia (doc 12): +16.06% ink energy with smoothing enabled.
+pub const QUARTZ_FONT_DILATION_PX: f32 = 0.105;
+
+/// Outline dilation (device pixels per side) for the active desktop profile.
+pub fn font_dilation_px(profile: DesktopProfile) -> f32 {
+    match profile {
+        // Mutter downsamples 2x supersampled surfaces bilinearly; compensate the lost edge energy.
+        DesktopProfile::Gnome => QUARTZ_FONT_DILATION_PX * 1.15,
+        _ => QUARTZ_FONT_DILATION_PX,
+    }
+}
+
 /// Compute optical dilation factor based on typographic font size (pt).
 ///
 /// Follows the Apple optical scaling curve: maximum dilation at small reading sizes

@@ -41,9 +41,14 @@ Sustituir de raiz el paradigma tradicional de renderizado (FreeType y ClearType)
     - [Instalacion y Despliegue en el Sistema](docs/guides/INSTALACION_Y_DESPLIEGUE.md)
     - [Manual de Comandos CLI y Perfiles](docs/guides/GUIA_DE_USO_Y_COMANDOS.md)
     - [Diagnostico y Resolucion de Problemas](docs/guides/DIAGNOSTICO_Y_RESOLUCION_PROBLEMAS.md)
-  - `docs/issues/`: Evidencias visuales activas (`docs/issues/captura_escritorio_navegadores.png`).
+  - `docs/issues/`: Evidencias visuales activas de la validacion en KDE Plasma 6 (`docs/issues/captura_kde_plasma_especimen_qt.png`, `docs/issues/captura_kde_plasma_aplicaciones.png`, `docs/issues/captura_kde_firefox.png`, `docs/issues/captura_kde_inter_ajustes_fuentes.png`), comparativa del especimen Qt (FreeType de referencia, Honey 0.7.0 y Honey actual) y comparativa con Inter Variable (`docs/issues/captura_inter_especimen_comparativa.png`, `docs/issues/captura_inter_zoom_11pt_comparativa.png`).
 - `bin/honey`: Herramienta CLI para administracion, verificacion de SELinux y conmutacion de perfiles.
-- `examples/`: Suites de validacion binaria C ABI (`examples/test_comprehensive_abi.c`).
+- `examples/`: Suites de validacion:
+  - `examples/test_comprehensive_abi.c`: humo de la C ABI (16 verificaciones).
+  - `examples/test_differential_parity.c`: arnes diferencial que carga FreeType real y Honey en el mismo proceso y compara metricas, cajas, bitmaps (gris, mono, LCD), desplazamiento subpixel, emboldening, `FT_Outline_Get_Bitmap`, `FT_Glyph_*` y fuentes variables.
+  - `examples/qt_specimen.cpp`: especimen tipografico Qt6 que atraviesa `QFontEngineFT` real. La variable `HONEY_SPECIMEN_FAMILY` cambia la familia (por defecto Noto Sans).
+  - `examples/quartz_ink_probe.c`: matriz de pixeles de un glifo en la notacion de quartzFree y energia de tinta, para calibrar la dilatacion de Quartz.
+- `scripts/vm-kde-testbed.sh`: banco de pruebas aislado en VirtualBox (Fedora + KDE Plasma 6 Wayland) para validar sin tocar el sistema anfitrion.
 
 ---
 
@@ -58,9 +63,31 @@ cargo build --release --workspace
 # Ejecutar pruebas unitarias de honey-core
 cargo test --workspace
 
-# Compilar y ejecutar la suite de compatibilidad C ABI (16 verificaciones)
+# Compilar y ejecutar la suite de compatibilidad C ABI (16 verificaciones).
+# El SONAME del shim es libfreetype.so.6: sin este enlace el cargador usaria la FreeType
+# del sistema y la suite validaria la biblioteca equivocada.
+ln -sf libhoney_shim.so target/release/libfreetype.so.6
 gcc -I/usr/include/freetype2 -Ltarget/release -lhoney_shim examples/test_comprehensive_abi.c -o /tmp/test_abi
 LD_LIBRARY_PATH=target/release /tmp/test_abi
+
+# Paridad diferencial contra la FreeType real del sistema
+gcc -O2 -I/usr/include/freetype2 examples/test_differential_parity.c -o /tmp/test_parity -ldl -lm
+/tmp/test_parity target/release/libhoney_shim.so
+```
+
+---
+
+### Validacion Aislada en KDE Plasma (VirtualBox)
+
+Las pruebas de integracion (reemplazo de `libfreetype.so.6` a nivel de sistema, `fc-cache`, sesion Plasma completa) se ejecutan en una maquina virtual desechable, nunca en el anfitrion:
+
+```bash
+scripts/vm-kde-testbed.sh create      # Fedora Cloud + VirtualBox, SSH solo en 127.0.0.1
+scripts/vm-kde-testbed.sh provision   # Plasma 6 Wayland, fuentes Noto VF, Rust, Qt6
+scripts/vm-kde-testbed.sh test        # build, tests, suite ABI y paridad diferencial
+scripts/vm-kde-testbed.sh specimen    # especimen Qt con FreeType y con Honey
+scripts/vm-kde-testbed.sh install     # honey install-system dentro de la VM y reinicio
+scripts/vm-kde-testbed.sh shot plasma # captura del framebuffer compuesto por KWin
 ```
 
 ---

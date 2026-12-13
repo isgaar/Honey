@@ -165,44 +165,52 @@ impl<'a> HoneyFace<'a> {
         None
     }
 
-    /// Retrieve the font family name if available (prioritizing English or first available).
-    pub fn family_name(&self) -> Option<String> {
-        let mut english = None;
+    /// Retrieve a string from the `name` table, preferring English (Windows 0x409 / Mac 0).
+    pub fn name_string(&self, name_id: u16) -> Option<String> {
         let mut any = None;
         for name in self.face.names() {
-            if name.name_id == ttf_parser::name_id::FAMILY {
-                if let Some(s) = name.to_string() {
-                    if name.language_id == 1033 || name.language_id == 0 {
-                        english = Some(s);
-                        break;
-                    }
-                    if any.is_none() {
-                        any = Some(s);
-                    }
+            if name.name_id != name_id {
+                continue;
+            }
+            if let Some(s) = name.to_string() {
+                if name.language_id == 1033 || name.language_id == 0 {
+                    return Some(s);
+                }
+                if any.is_none() {
+                    any = Some(s);
                 }
             }
         }
-        english.or(any)
+        any
     }
 
-    /// Retrieve the font style (subfamily) name if available (e.g. Regular, Italic, Bold).
+    /// Font family name with FreeType precedence: typographic family (ID 16), then legacy (ID 1).
+    pub fn family_name(&self) -> Option<String> {
+        self.name_string(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
+            .or_else(|| self.name_string(ttf_parser::name_id::FAMILY))
+    }
+
+    /// Style name with FreeType precedence: typographic subfamily (ID 17), then legacy (ID 2).
     pub fn style_name(&self) -> Option<String> {
-        let mut english = None;
-        let mut any = None;
-        for name in self.face.names() {
-            if name.name_id == ttf_parser::name_id::SUBFAMILY {
-                if let Some(s) = name.to_string() {
-                    if name.language_id == 1033 || name.language_id == 0 {
-                        english = Some(s);
-                        break;
-                    }
-                    if any.is_none() {
-                        any = Some(s);
-                    }
-                }
-            }
-        }
-        english.or(any)
+        self.name_string(ttf_parser::name_id::TYPOGRAPHIC_SUBFAMILY)
+            .or_else(|| self.name_string(ttf_parser::name_id::SUBFAMILY))
+    }
+
+    /// Parse the `fvar` variation axes (empty for static fonts).
+    pub fn variation_axes(&self) -> Vec<VariationAxis> {
+        parse_fvar(self.table_data(*b"fvar")).0
+    }
+
+    /// Parse the `fvar` named instances (empty for static fonts).
+    pub fn named_instances(&self) -> Vec<NamedInstance> {
+        parse_fvar(self.table_data(*b"fvar")).1
+    }
+
+    /// Apply a design-space coordinate on a variation axis (gvar/HVAR/CFF2 deltas).
+    pub fn set_variation(&mut self, tag: [u8; 4], value: f32) -> bool {
+        self.face
+            .set_variation(ttf_parser::Tag::from_bytes(&tag), value)
+            .is_some()
     }
 
     /// Check if font face is marked as italic or oblique.
@@ -212,7 +220,7 @@ impl<'a> HoneyFace<'a> {
 
     /// Check if font face is marked as bold.
     pub fn is_bold(&self) -> bool {
-        self.face.is_bold() || self.face.weight().to_number() >= 700
+        self.face.is_bold()
     }
 
     /// Check if font face is monospaced.
@@ -400,6 +408,107 @@ impl<'a> HoneyFace<'a> {
     }
 }
 
+/// One `fvar` variation axis in design-space units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VariationAxis {
+    pub tag: [u8; 4],
+    pub min: f32,
+    pub default: f32,
+    pub max: f32,
+    pub flags: u16,
+    pub name_id: u16,
+}
+
+/// One `fvar` named instance (e.g. "Bold" = wght 700).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedInstance {
+    pub subfamily_name_id: u16,
+    pub postscript_name_id: Option<u16>,
+    pub coords: Vec<f32>,
+}
+
+fn read_u16(d: &[u8], off: usize) -> Option<u16> {
+    d.get(off..off + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn read_fixed(d: &[u8], off: usize) -> Option<f32> {
+    d.get(off..off + 4)
+        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32 / 65536.0)
+}
+
+/// Parse the OpenType `fvar` table (spec 1.0). Malformed tables yield empty results.
+fn parse_fvar(data: Option<&[u8]>) -> (Vec<VariationAxis>, Vec<NamedInstance>) {
+    let mut axes = Vec::new();
+    let mut instances = Vec::new();
+    let Some(d) = data else {
+        return (axes, instances);
+    };
+    let (Some(axes_off), Some(axis_count), Some(axis_size), Some(inst_count), Some(inst_size)) = (
+        read_u16(d, 4),
+        read_u16(d, 8),
+        read_u16(d, 10),
+        read_u16(d, 12),
+        read_u16(d, 14),
+    ) else {
+        return (axes, instances);
+    };
+    let (axes_off, axis_count, axis_size) = (axes_off as usize, axis_count as usize, axis_size as usize);
+    if axis_size < 20 {
+        return (axes, instances);
+    }
+    for i in 0..axis_count {
+        let o = axes_off + i * axis_size;
+        let (Some(tag), Some(min), Some(def), Some(max), Some(flags), Some(name_id)) = (
+            d.get(o..o + 4),
+            read_fixed(d, o + 4),
+            read_fixed(d, o + 8),
+            read_fixed(d, o + 12),
+            read_u16(d, o + 16),
+            read_u16(d, o + 18),
+        ) else {
+            return (Vec::new(), Vec::new());
+        };
+        axes.push(VariationAxis {
+            tag: [tag[0], tag[1], tag[2], tag[3]],
+            min,
+            default: def,
+            max,
+            flags,
+            name_id,
+        });
+    }
+    let inst_size = inst_size as usize;
+    let coords_len = axis_count * 4;
+    if inst_size < coords_len + 4 {
+        return (axes, instances);
+    }
+    let inst_base = axes_off + axis_count * axis_size;
+    for i in 0..inst_count as usize {
+        let o = inst_base + i * inst_size;
+        let Some(subfamily_name_id) = read_u16(d, o) else {
+            break;
+        };
+        let mut coords = Vec::with_capacity(axis_count);
+        for a in 0..axis_count {
+            match read_fixed(d, o + 4 + a * 4) {
+                Some(v) => coords.push(v),
+                None => return (axes, instances),
+            }
+        }
+        let postscript_name_id = if inst_size >= coords_len + 6 {
+            read_u16(d, o + 4 + coords_len).filter(|&id| id != 0xFFFF)
+        } else {
+            None
+        };
+        instances.push(NamedInstance {
+            subfamily_name_id,
+            postscript_name_id,
+            coords,
+        });
+    }
+    (axes, instances)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +530,30 @@ mod tests {
             assert!(!face.is_bold(), "Default weight must not be bold");
         }
     }
-}
 
+    #[test]
+    fn test_fvar_axes_instances_and_variation() {
+        let path = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf";
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let mut face = HoneyFace::from_slice(&bytes, 0).expect("parse NotoSans[wght]");
+        let axes = face.variation_axes();
+        let wght = axes.iter().position(|a| &a.tag == b"wght").expect("wght axis");
+        assert_eq!(axes[wght].default, 400.0);
+        let instances = face.named_instances();
+        assert!(instances.len() >= 2, "Noto Sans VF ships named instances");
+        let bold = instances
+            .iter()
+            .find(|i| face.name_string(i.subfamily_name_id).as_deref() == Some("Bold"))
+            .expect("Bold named instance");
+        assert_eq!(bold.coords[wght], 700.0);
+
+        let gid = face.glyph_index('H').expect("H");
+        let regular = face.render_glyph(gid, 32.0, 0.0, 0.0).expect("regular H");
+        assert!(face.set_variation(*b"wght", 900.0));
+        let black = face.render_glyph(gid, 32.0, 0.0, 0.0).expect("black H");
+        let ink = |b: &RasterBitmap| b.buffer.iter().map(|&v| v as u64).sum::<u64>();
+        assert!(ink(&black.0) > ink(&regular.0) * 13 / 10, "wght=900 must add ink");
+    }
+}

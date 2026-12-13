@@ -65,15 +65,6 @@ impl GlyphOutline {
     }
 }
 
-/// A line segment edge for scanline area sampling.
-#[derive(Debug, Clone, Copy)]
-struct Edge {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    dir: f32,
-}
 
 /// Rasterized 8-bit grayscale glyph bitmap.
 #[derive(Debug, Clone)]
@@ -85,12 +76,167 @@ pub struct RasterBitmap {
     pub buffer: Vec<u8>,
 }
 
+/// Maximum deviation (in pixels) tolerated between a Bezier curve and its flattened polyline.
+const FLATTEN_TOLERANCE: f32 = 0.03;
+/// Hard cap on subdivisions per curve segment to bound work on degenerate input.
+const MAX_CURVE_SUBDIVISIONS: usize = 64;
+
 /// Analytic area rasterizer for Quartz-grade glyph rendering.
+///
+/// Coverage is computed exactly from the signed area swept by every edge inside each pixel
+/// (no supersampling, no grid snapping). Curves are flattened adaptively so that the polyline
+/// never deviates more than `FLATTEN_TOLERANCE` pixels from the true Bezier contour.
 pub struct QuartzRasterizer {
     width: usize,
     height: usize,
     subpixel_offset_x: f32,
     subpixel_offset_y: f32,
+}
+
+/// Signed-area accumulation buffer. Each row has `width + 2` cells so that edges touching the
+/// right border never spill into the next row.
+struct Accumulator {
+    width: usize,
+    height: usize,
+    stride: usize,
+    cells: Vec<f32>,
+}
+
+impl Accumulator {
+    fn new(width: usize, height: usize) -> Self {
+        let stride = width + 2;
+        Self {
+            width,
+            height,
+            stride,
+            cells: vec![0.0; stride * height],
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, row: usize, col: isize, value: f32) {
+        let col = col.clamp(0, self.stride as isize - 1) as usize;
+        self.cells[row * self.stride + col] += value;
+    }
+
+    /// Accumulate one straight edge from `p0` to `p1` (pixel coordinates, y grows downwards).
+    fn line(&mut self, p0: Point, p1: Point) {
+        if (p0.y - p1.y).abs() <= f32::EPSILON {
+            return;
+        }
+        let (dir, top, bottom) = if p0.y < p1.y {
+            (1.0f32, p0, p1)
+        } else {
+            (-1.0f32, p1, p0)
+        };
+        let max_x = self.width as f32;
+        let dxdy = (bottom.x - top.x) / (bottom.y - top.y);
+
+        let y_start = top.y.max(0.0);
+        let y_end = bottom.y.min(self.height as f32);
+        if y_start >= y_end {
+            return;
+        }
+        let mut x = top.x + (y_start - top.y) * dxdy;
+        let mut row = y_start as usize;
+
+        while row < self.height && (row as f32) < y_end {
+            let row_top = (row as f32).max(y_start);
+            let row_bottom = ((row + 1) as f32).min(y_end);
+            let dy = row_bottom - row_top;
+            let x_next = x + dxdy * dy;
+            let d = dy * dir;
+
+            let xa = x.clamp(0.0, max_x);
+            let xb = x_next.clamp(0.0, max_x);
+            let (x0, x1) = if xa < xb { (xa, xb) } else { (xb, xa) };
+            let x0_floor = x0.floor();
+            let x0i = x0_floor as isize;
+            let x1_ceil = x1.ceil();
+            let x1i = x1_ceil as isize;
+
+            if x1i <= x0i + 1 {
+                // Edge stays within a single pixel column on this row.
+                let mid = 0.5 * (xa + xb) - x0_floor;
+                self.add(row, x0i, d - d * mid);
+                self.add(row, x0i + 1, d * mid);
+            } else {
+                let s = 1.0 / (x1 - x0);
+                let x0f = x0 - x0_floor;
+                let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
+                let x1f = x1 - x1_ceil + 1.0;
+                let am = 0.5 * s * x1f * x1f;
+                self.add(row, x0i, d * a0);
+                if x1i == x0i + 2 {
+                    self.add(row, x0i + 1, d * (1.0 - a0 - am));
+                } else {
+                    let a1 = s * (1.5 - x0f);
+                    self.add(row, x0i + 1, d * (a1 - a0));
+                    for xi in (x0i + 2)..(x1i - 1) {
+                        self.add(row, xi, d * s);
+                    }
+                    let a2 = a1 + (x1i - x0i - 3) as f32 * s;
+                    self.add(row, x1i - 1, d * (1.0 - a2 - am));
+                }
+                self.add(row, x1i, d * am);
+            }
+
+            x = x_next;
+            row += 1;
+        }
+    }
+
+    fn quad(&mut self, p0: Point, c: Point, p2: Point) {
+        let ddx = p0.x - 2.0 * c.x + p2.x;
+        let ddy = p0.y - 2.0 * c.y + p2.y;
+        let dd = ddx.hypot(ddy);
+        let n = ((dd / (8.0 * FLATTEN_TOLERANCE)).sqrt().ceil() as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
+        let mut prev = p0;
+        for step in 1..=n {
+            let t = step as f32 / n as f32;
+            let it = 1.0 - t;
+            let pt = Point::new(
+                it * it * p0.x + 2.0 * it * t * c.x + t * t * p2.x,
+                it * it * p0.y + 2.0 * it * t * c.y + t * t * p2.y,
+            );
+            self.line(prev, pt);
+            prev = pt;
+        }
+    }
+
+    fn cubic(&mut self, p0: Point, c1: Point, c2: Point, p3: Point) {
+        let dd1 = (p0.x - 2.0 * c1.x + c2.x).hypot(p0.y - 2.0 * c1.y + c2.y);
+        let dd2 = (c1.x - 2.0 * c2.x + p3.x).hypot(c1.y - 2.0 * c2.y + p3.y);
+        let dd = dd1.max(dd2);
+        let n = ((0.75 * dd / FLATTEN_TOLERANCE).sqrt().ceil() as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
+        let mut prev = p0;
+        for step in 1..=n {
+            let t = step as f32 / n as f32;
+            let it = 1.0 - t;
+            let pt = Point::new(
+                it * it * it * p0.x + 3.0 * it * it * t * c1.x + 3.0 * it * t * t * c2.x + t * t * t * p3.x,
+                it * it * it * p0.y + 3.0 * it * it * t * c1.y + 3.0 * it * t * t * c2.y + t * t * t * p3.y,
+            );
+            self.line(prev, pt);
+            prev = pt;
+        }
+    }
+
+    /// Integrate the signed area deltas row by row into an 8-bit coverage mask (non-zero rule).
+    fn into_mask(self) -> Vec<u8> {
+        let mut out = vec![0u8; self.width * self.height];
+        for row in 0..self.height {
+            let mut acc = 0.0f32;
+            let cells = &self.cells[row * self.stride..row * self.stride + self.width];
+            let dst = &mut out[row * self.width..(row + 1) * self.width];
+            for (cell, px) in cells.iter().zip(dst.iter_mut()) {
+                acc += *cell;
+                let cov = acc.abs().min(1.0);
+                *px = (cov * 255.0 + 0.5) as u8;
+            }
+        }
+        out
+    }
 }
 
 impl QuartzRasterizer {
@@ -111,179 +257,61 @@ impl QuartzRasterizer {
     }
 
     /// Rasterize an outline into an 8-bit coverage mask.
+    ///
+    /// Open contours are closed implicitly, matching the non-zero fill semantics of FreeType
+    /// and CoreGraphics.
     pub fn rasterize(&self, outline: &GlyphOutline) -> RasterBitmap {
-        let mut edges = Vec::new();
-        let mut curr = Point::default();
-        let mut start = Point::default();
-
+        let mut acc = Accumulator::new(self.width, self.height);
         let ox = self.subpixel_offset_x;
         let oy = self.subpixel_offset_y;
+        let shift = |p: &Point| Point::new(p.x + ox, p.y + oy);
+
+        let mut curr = Point::default();
+        let mut start = Point::default();
+        let mut open = false;
 
         for seg in &outline.segments {
             match seg {
                 PathSegment::MoveTo(p) => {
-                    curr = Point::new(p.x + ox, p.y + oy);
+                    if open {
+                        acc.line(curr, start);
+                    }
+                    curr = shift(p);
                     start = curr;
+                    open = true;
                 }
                 PathSegment::LineTo(p) => {
-                    let next = Point::new(p.x + ox, p.y + oy);
-                    if (curr.y - next.y).abs() > 1e-5 {
-                        let (p0, p1, dir) = if curr.y < next.y {
-                            (curr, next, 1.0f32)
-                        } else {
-                            (next, curr, -1.0f32)
-                        };
-                        edges.push(Edge {
-                            x0: p0.x,
-                            y0: p0.y,
-                            x1: p1.x,
-                            y1: p1.y,
-                            dir,
-                        });
-                    }
+                    let next = shift(p);
+                    acc.line(curr, next);
                     curr = next;
                 }
-                PathSegment::QuadTo(ctrl, to) => {
-                    // Approximate quad curve with 4 line segments
-                    let c = Point::new(ctrl.x + ox, ctrl.y + oy);
-                    let end = Point::new(to.x + ox, to.y + oy);
-                    let mut prev = curr;
-                    for step in 1..=4 {
-                        let t = step as f32 / 4.0;
-                        let inv_t = 1.0 - t;
-                        let pt = Point::new(
-                            inv_t * inv_t * curr.x + 2.0 * inv_t * t * c.x + t * t * end.x,
-                            inv_t * inv_t * curr.y + 2.0 * inv_t * t * c.y + t * t * end.y,
-                        );
-                        if (prev.y - pt.y).abs() > 1e-5 {
-                            let (p0, p1, dir) = if prev.y < pt.y {
-                                (prev, pt, 1.0f32)
-                            } else {
-                                (pt, prev, -1.0f32)
-                            };
-                            edges.push(Edge {
-                                x0: p0.x,
-                                y0: p0.y,
-                                x1: p1.x,
-                                y1: p1.y,
-                                dir,
-                            });
-                        }
-                        prev = pt;
-                    }
+                PathSegment::QuadTo(c, to) => {
+                    let end = shift(to);
+                    acc.quad(curr, shift(c), end);
                     curr = end;
                 }
                 PathSegment::CubicTo(c1, c2, to) => {
-                    let cp1 = Point::new(c1.x + ox, c1.y + oy);
-                    let cp2 = Point::new(c2.x + ox, c2.y + oy);
-                    let end = Point::new(to.x + ox, to.y + oy);
-                    let mut prev = curr;
-                    for step in 1..=6 {
-                        let t = step as f32 / 6.0;
-                        let it = 1.0 - t;
-                        let pt = Point::new(
-                            it * it * it * curr.x
-                                + 3.0 * it * it * t * cp1.x
-                                + 3.0 * it * t * t * cp2.x
-                                + t * t * t * end.x,
-                            it * it * it * curr.y
-                                + 3.0 * it * it * t * cp1.y
-                                + 3.0 * it * t * t * cp2.y
-                                + t * t * t * end.y,
-                        );
-                        if (prev.y - pt.y).abs() > 1e-5 {
-                            let (p0, p1, dir) = if prev.y < pt.y {
-                                (prev, pt, 1.0f32)
-                            } else {
-                                (pt, prev, -1.0f32)
-                            };
-                            edges.push(Edge {
-                                x0: p0.x,
-                                y0: p0.y,
-                                x1: p1.x,
-                                y1: p1.y,
-                                dir,
-                            });
-                        }
-                        prev = pt;
-                    }
+                    let end = shift(to);
+                    acc.cubic(curr, shift(c1), shift(c2), end);
                     curr = end;
                 }
                 PathSegment::Close => {
-                    if (curr.x - start.x).hypot(curr.y - start.y) > 1e-5 {
-                        let (p0, p1, dir) = if curr.y < start.y {
-                            (curr, start, 1.0f32)
-                        } else {
-                            (start, curr, -1.0f32)
-                        };
-                        edges.push(Edge {
-                            x0: p0.x,
-                            y0: p0.y,
-                            x1: p1.x,
-                            y1: p1.y,
-                            dir,
-                        });
-                    }
+                    acc.line(curr, start);
                     curr = start;
+                    open = false;
                 }
             }
         }
-
-        // Multi-sample scanline coverage (8 subpixel samples per scanline)
-        let sub_samples = 8;
-        let mut cov_buffer = vec![0.0f32; self.width * self.height];
-
-        for y in 0..self.height {
-            for sub_y in 0..sub_samples {
-                let sample_y = y as f32 + (sub_y as f32 + 0.5) / sub_samples as f32;
-                let mut crossings = Vec::new();
-
-                for edge in &edges {
-                    if edge.y0 <= sample_y && sample_y < edge.y1 {
-                        let t = (sample_y - edge.y0) / (edge.y1 - edge.y0);
-                        let x = edge.x0 + t * (edge.x1 - edge.x0);
-                        crossings.push((x, edge.dir));
-                    }
-                }
-
-                crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-
-                let mut winding = 0.0f32;
-                let mut last_x = 0.0f32;
-
-                for (x, dir) in crossings {
-                    if winding.abs() > 0.01 {
-                        let x_start = (last_x.floor() as isize).max(0) as usize;
-                        let x_end = (x.ceil() as isize).min(self.width as isize).max(0) as usize;
-
-                        for px in x_start..x_end {
-                            let cov_left = (px as f32).max(last_x);
-                            let cov_right = ((px + 1) as f32).min(x);
-                            if cov_right > cov_left {
-                                let span = (cov_right - cov_left).clamp(0.0, 1.0);
-                                let inc = span / sub_samples as f32;
-                                let idx = y * self.width + px;
-                                cov_buffer[idx] += inc;
-                            }
-                        }
-                    }
-                    winding += dir;
-                    last_x = x;
-                }
-            }
+        if open {
+            acc.line(curr, start);
         }
-
-        let buffer = cov_buffer
-            .into_iter()
-            .map(|cov| (cov * 255.0 + 0.5).min(255.0) as u8)
-            .collect();
 
         RasterBitmap {
             width: self.width,
             height: self.height,
             left: 0,
             top: 0,
-            buffer,
+            buffer: acc.into_mask(),
         }
     }
 }
@@ -309,5 +337,104 @@ mod tests {
         assert_eq!(bmp.buffer[4 * 8 + 4], 255);
         // Outer pixels should be 0
         assert_eq!(bmp.buffer[0 * 8 + 0], 0);
+    }
+
+    fn rect(outline: &mut GlyphOutline, x0: f32, y0: f32, x1: f32, y1: f32) {
+        outline.move_to(x0, y0);
+        outline.line_to(x1, y0);
+        outline.line_to(x1, y1);
+        outline.line_to(x0, y1);
+        outline.close();
+    }
+
+    #[test]
+    fn test_fractional_edges_are_exact_area() {
+        // A stem covering half of column 2 and half of column 5, with a quarter-pixel top edge.
+        let mut outline = GlyphOutline::new();
+        rect(&mut outline, 2.5, 1.75, 5.5, 6.0);
+        let bmp = QuartzRasterizer::new(8, 8).rasterize(&outline);
+        assert_eq!(bmp.buffer[3 * 8 + 2], 128, "half-covered left column");
+        assert_eq!(bmp.buffer[3 * 8 + 5], 128, "half-covered right column");
+        assert_eq!(bmp.buffer[3 * 8 + 3], 255, "interior");
+        assert_eq!(bmp.buffer[8 + 3], 64, "quarter-covered top row");
+        assert_eq!(bmp.buffer[8 + 2], 32, "corner pixel = 0.5 * 0.25");
+    }
+
+    #[test]
+    fn test_diagonal_triangle_area() {
+        // Right triangle filling exactly half of a 4x4 square: total ink = 8 px.
+        let mut outline = GlyphOutline::new();
+        outline.move_to(0.0, 0.0);
+        outline.line_to(4.0, 4.0);
+        outline.line_to(0.0, 4.0);
+        outline.close();
+        let bmp = QuartzRasterizer::new(4, 4).rasterize(&outline);
+        let ink: u32 = bmp.buffer.iter().map(|&v| v as u32).sum();
+        assert!((ink as i32 - 8 * 255).abs() <= 4, "ink {ink}");
+        // Pixels cut by the diagonal are exactly half covered.
+        for i in 0..4 {
+            assert_eq!(bmp.buffer[i * 4 + i], 128);
+        }
+    }
+
+    #[test]
+    fn test_subpixel_offset_migrates_coverage() {
+        let mut outline = GlyphOutline::new();
+        rect(&mut outline, 2.0, 0.0, 3.0, 4.0);
+        let base = QuartzRasterizer::new(6, 4).rasterize(&outline);
+        let shifted = QuartzRasterizer::new(6, 4)
+            .with_subpixel_offset(0.25, 0.0)
+            .rasterize(&outline);
+        assert_eq!(base.buffer[2], 255);
+        assert_eq!(shifted.buffer[2], 191);
+        assert_eq!(shifted.buffer[3], 64);
+    }
+
+    #[test]
+    fn test_overlapping_contours_nonzero() {
+        // Variable fonts ship overlapping contours; the overlap must not exceed full coverage
+        // nor cancel out.
+        let mut outline = GlyphOutline::new();
+        rect(&mut outline, 1.0, 1.0, 5.0, 5.0);
+        rect(&mut outline, 3.0, 3.0, 7.0, 7.0);
+        let bmp = QuartzRasterizer::new(8, 8).rasterize(&outline);
+        assert_eq!(bmp.buffer[4 * 8 + 4], 255);
+        assert_eq!(bmp.buffer[2 * 8 + 2], 255);
+        assert_eq!(bmp.buffer[6 * 8 + 6], 255);
+        assert_eq!(bmp.buffer[2 * 8 + 6], 0);
+    }
+
+    #[test]
+    fn test_counter_contour_is_hollow() {
+        // Outer clockwise square with an inner counter-clockwise hole (like 'o').
+        let mut outline = GlyphOutline::new();
+        rect(&mut outline, 0.0, 0.0, 8.0, 8.0);
+        outline.move_to(2.0, 2.0);
+        outline.line_to(2.0, 6.0);
+        outline.line_to(6.0, 6.0);
+        outline.line_to(6.0, 2.0);
+        outline.close();
+        let bmp = QuartzRasterizer::new(8, 8).rasterize(&outline);
+        assert_eq!(bmp.buffer[4 * 8 + 4], 0);
+        assert_eq!(bmp.buffer[8 + 1], 255);
+    }
+
+    #[test]
+    fn test_curve_flattening_matches_circle_area() {
+        // Circle of radius 20 built from 4 cubic arcs: area = pi * r^2.
+        let r = 20.0f32;
+        let k = 0.552_284_8 * r;
+        let (cx, cy) = (24.0f32, 24.0f32);
+        let mut outline = GlyphOutline::new();
+        outline.move_to(cx + r, cy);
+        outline.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+        outline.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+        outline.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+        outline.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+        outline.close();
+        let bmp = QuartzRasterizer::new(48, 48).rasterize(&outline);
+        let area: f64 = bmp.buffer.iter().map(|&v| v as f64 / 255.0).sum();
+        let expected = std::f64::consts::PI * (r as f64) * (r as f64);
+        assert!((area - expected).abs() / expected < 0.002, "area {area} vs {expected}");
     }
 }

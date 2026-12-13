@@ -61,17 +61,19 @@ pub fn blend_linear(text_srgb: u8, bg_srgb: u8, alpha_u8: u8) -> u8 {
 }
 ```
 
-### 2.2 `dilation.rs`: Dilatacion Isotropica sin Distorsion de Metricas
-La funcion [dilate_mask](../../crates/honey-core/src/dilation.rs#L28-L50) aplica un kernel de vecindad de 8 direcciones sobre la matriz de cobertura. No modifica las dimensiones de la imagen ni desplaza las metricas de posicionamiento horizontal:
-- Peso central: $1.0\times$.
-- Vecinos cardinales (4-conectados): $\text{factor} \times 0.35$.
-- Vecinos diagonales: $\text{factor} \times 0.15$.
+### 2.2 `dilation.rs`: Dilatacion Geometrica de Quartz
+La ruta de produccion del shim reproduce `CGContextSetFontDilation`: antes de rasterizar, [quartz_dilated_points](../../crates/honey-shim/src/lib.rs#L73) desplaza cada borde del contorno hacia fuera una distancia constante en pixeles de dispositivo, [QUARTZ_FONT_DILATION_PX](../../crates/honey-core/src/dilation.rs#L24) $= 0.105$ px, mediante [offset_outline](../../crates/honey-shim/src/lib.rs#L2520) en coma flotante con uniones a inglete. El contorno dilatado se representa en unidades de 1/4096 px para que la distancia no se cuantice a 1/64 px en los bordes alineados a los ejes. Avances, metricas y dimensiones del glifo logico no cambian.
+- Calibracion: con el mismo motor con y sin dilatacion, la 'e' de 16 px gana +16.12% de energia de tinta (macOS Sequoia, Helvetica 16 pt: +16.06%).
+- A diferencia de una ganancia sobre la cobertura, los pixeles de borde parciales se oscurecen en proporcion a la longitud del borde que atraviesan, no aparece halo claro y los contraformas pequenas no se cierran.
+- El perfil `gnome` multiplica la distancia por $1.15$ ([font_dilation_px](../../crates/honey-core/src/dilation.rs#L27)).
 
-### 2.3 `rasterizer.rs`: Muestreo de Area Subpixel Fraccionario
-Implementa [QuartzRasterizer](../../crates/honey-core/src/rasterizer.rs#L89-L314):
-- Descompone curvas cuadraticas y cubicas de Bezier en pequenas lineas rectas mediante subdivision analitica adaptativa.
-- Muestrea 8 sub-scanlines por fila fisica de pixel con desfase fraccionario subpixel.
-- Calcula el *winding number* continuo para soportar contornos con relleno par-impar (*Even-Odd*) o no-cero (*Non-Zero Winding*).
+La funcion heredada [dilate_mask](../../crates/honey-core/src/dilation.rs#L73-L147) (kernel de 8 vecinos sobre la cobertura) se conserva solo para `honey-bench` y la exportacion `honey_dilate_mask`.
+
+### 2.3 `rasterizer.rs`: Cobertura de Area Analitica Exacta
+Implementa [QuartzRasterizer](../../crates/honey-core/src/rasterizer.rs#L89-L94):
+- Descompone curvas cuadraticas y cubicas de Bezier en lineas rectas mediante subdivision adaptativa con tolerancia de 0.03 px.
+- Acumula area con signo por celda ([Accumulator](../../crates/honey-core/src/rasterizer.rs#L98)), sin supermuestreo por sub-scanlines: la cobertura de cada pixel es exacta para el contorno poligonal.
+- Aplica la regla de relleno no-cero (*Non-Zero Winding*), correcta para contornos solapados de fuentes variables.
 
 ---
 

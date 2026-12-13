@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0 (en desarrollo)
+
+Validacion en KDE Plasma 6.8 (Wayland, Qt 6.11) sobre Fedora 44 en una maquina virtual aislada, con Honey instalado como `libfreetype.so.6` de todo el sistema (KWin, plasmashell, Dolphin, Kate, Konsole, Firefox).
+
+- Rasterizador de `honey-core` reescrito: cobertura de area analitica exacta por acumulacion de area con signo (sin supermuestreo de 8 lineas), subdivision adaptativa de curvas Bezier con tolerancia de 0.03 px y sin asignaciones de memoria por scanline. Regla de relleno non-zero correcta para contornos solapados de fuentes variables.
+- `FT_Render_Glyph`, `FT_Glyph_To_Bitmap` y `FT_Outline_Get_Bitmap` rasterizan ahora el `FT_Outline` real del cliente: se respetan `FT_Outline_Translate` (posicionamiento subpixel de Qt/Cairo, reglas 2 y 7 de Quartz), `FT_Outline_Transform`, `FT_Set_Transform` y el emboldening. Antes se re-rasterizaba desde el archivo y se perdia el desplazamiento.
+- Modos `FT_RENDER_MODE_LCD` y `LCD_V`: se respeta el formato binario que exige la ABI (3 muestras por pixel) con cobertura R=G=B. Corrige el texto ilegible de todas las aplicaciones Qt en sesiones Plasma, cuyo valor por defecto es `XftSubPixel=rgb`, sin introducir franjas cromaticas.
+- `FT_Outline_Get_Bitmap` implementado (antes devolvia exito con el bitmap vacio; ruta de glifos de Skia).
+- `FT_Outline_EmboldenXY`, `FT_Outline_Embolden` y `FT_GlyphSlot_Embolden` implementados (negrita sintetica de Qt y Cairo); nuevo `FT_Outline_Get_Orientation`.
+- `FT_Outline_Decompose` con semantica exacta de FreeType: puntos medios implicitos entre controles conicos consecutivos, contornos que empiezan fuera de curva, segmento de cierre, `shift` y `delta`.
+- Escalado con aritmetica de FreeType: `x_scale`/`y_scale` en 16.16 producian valores 64 veces menores; redondeo 26.6 de `FT_Set_Char_Size`, resoluciones y anchos independientes, metricas globales ajustadas a la rejilla. `linearHoriAdvance` exacto.
+- Fuentes variables: `FT_Get_MM_Var` (bloque unico liberable con `free()`), `FT_Get_Var_Axis_Flags`, `FT_Set/Get_Var_Design_Coordinates`, `FT_Set/Get_Var_Blend_Coordinates`, `FT_Set_Named_Instance` e instancias con nombre via `face_index >> 16`. Lectura de `fvar` en `honey-core` y aplicacion de `gvar`/`HVAR`.
+- Corregido un fallo de segmentacion en `FT_Glyph_Copy` (interpretaba un `FT_Glyph` como `FT_GlyphSlot`) y la mutacion del glifo origen en `FT_Glyph_To_Bitmap` con `origin`.
+- `FT_Glyph_Get_CBox` respeta los modos `GRIDFIT`, `TRUNCATE` y `PIXELS`.
+- Paridad de nombres con FreeType: familia tipografica (ID 16) y subfamilia (ID 17) antes de las heredadas; `FT_STYLE_FLAG_BOLD` solo desde `fsSelection`; numero de instancias en los bits 16-30 de `style_flags`.
+- Enlazado: se elimina el script de version anonimo adicional, incompatible con GNU ld 2.46 y el script que ya genera rustc (el shim no compilaba en Fedora 44).
+- La suite ABI documentada cargaba en realidad la FreeType del sistema por el SONAME; el procedimiento enlaza ahora `target/release/libfreetype.so.6`.
+- Nuevas herramientas: `examples/test_differential_parity.c` (6131 comprobaciones contra FreeType 2.14.3, 0 fallos), `examples/qt_specimen.cpp` y `scripts/vm-kde-testbed.sh`.
+- Dilatacion de Quartz geometrica (`CGContextSetFontDilation`): cada borde del contorno se desplaza hacia fuera una distancia constante en pixeles de dispositivo (`QUARTZ_FONT_DILATION_PX = 0.105`) antes de rasterizar, en lugar de la ganancia multiplicativa sobre la cobertura. El contorno dilatado se guarda con precision de 1/4096 px para que la distancia no se cuantice a 1/64 px en los bordes alineados a los ejes. Reproduce el patron medido en macOS: los pixeles de borde parciales se oscurecen, no aparece halo claro alrededor del glifo y los ojos de 'e' y 'a' no se cierran. Avances y metricas no cambian.
+- Calibracion con la metodologia de quartzFree (mismo motor con y sin suavizado): 'e' de 16 px gana +16.12% de energia de tinta (macOS Sequoia, Helvetica 16 pt: +16.06%). Prueba `test_quartz_dilation_matches_macos_measurement` con banda 15.5% a 16.7%.
+- Validacion con Inter Variable instalada desde la interfaz de KDE (`kfontinst`) como fuente del sistema: sin pixeles cromaticos, pesos 300 a 900 por instancias con nombre, +9.9% de tinta frente a FreeType con hinting en fondo claro y +14.5% en fondo oscuro (Noto Sans: +11.6%). Evidencias: [comparativa](docs/issues/captura_inter_especimen_comparativa.png), [zoom 11 pt](docs/issues/captura_inter_zoom_11pt_comparativa.png), [ajustes de fuentes](docs/issues/captura_kde_inter_ajustes_fuentes.png).
+- `examples/quartz_ink_probe.c`: imprime la matriz de pixeles de un glifo en la notacion de quartzFree y su energia de tinta. `examples/qt_specimen.cpp` acepta `HONEY_SPECIMEN_FAMILY` para cambiar de familia.
+
 ## 0.7.0
 
 - Arquitectura de Paridad Quartz 1:1 basada en la investigacion empirica de macOS Sequoia (CoreGraphics, CoreText y SkyLight/Metal).

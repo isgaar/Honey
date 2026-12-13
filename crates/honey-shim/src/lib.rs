@@ -7,8 +7,7 @@
 #![allow(non_camel_case_types)]
 
 use honey_core::{
-    compute_dilation_factor_with_profile, dilate_mask, DesktopProfile, GlyphOutline, HoneyFace,
-    OutlineBuilder, QuartzRasterizer,
+    font_dilation_px, DesktopProfile, GlyphOutline, HoneyFace, OutlineBuilder, QuartzRasterizer,
 };
 use std::ffi::{c_char, c_int, c_long, c_short, c_uchar, c_uint, c_ulong, c_ushort, c_void, CStr, CString};
 use std::fs;
@@ -43,6 +42,53 @@ fn get_active_profile() -> DesktopProfile {
 extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
+}
+
+/// Parse the face backing `ctx` with its active variation coordinates applied.
+///
+/// # Safety
+/// `ctx` must be a live `FaceContext` owned by an open `FT_Face`; the returned face borrows its
+/// font bytes and must not outlive `FT_Done_Face`.
+unsafe fn ctx_face<'a>(ctx: *const FaceContext) -> Option<HoneyFace<'a>> {
+    if ctx.is_null() {
+        return None;
+    }
+    let data: &'a [u8] = slice::from_raw_parts((*ctx).font_data.as_ptr(), (*ctx).font_data.len());
+    let mut hf = HoneyFace::from_slice(data, (*ctx).actual_face_index).ok()?;
+    for &(tag, value) in &(*ctx).var_coords {
+        hf.set_variation(tag, value);
+    }
+    Some(hf)
+}
+
+/// Copy of `outline` dilated outwards by the Quartz font smoothing distance (device space).
+///
+/// Every edge moves out by `font_dilation_px` on each side, the way CoreGraphics applies
+/// `CGContextSetFontDilation`; advances and glyph metrics are untouched. Returns the new points
+/// in `DILATED_UNITS_PER_PX` units, to be used with the caller's tags/contours.
+/// Fixed-point resolution used for dilated outlines: 1/4096 px (26.6 coordinates shifted by 6),
+/// so sub-1/64 dilation distances are not re-quantized on axis-aligned edges.
+const DILATED_UNITS_PER_PX: c_long = 4096;
+
+unsafe fn quartz_dilated_points(outline: &FT_Outline) -> Option<Vec<FT_Vector>> {
+    let n = outline.n_points.max(0) as usize;
+    if n == 0 || outline.points.is_null() {
+        return None;
+    }
+    let d = font_dilation_px(get_active_profile()) as f64 * DILATED_UNITS_PER_PX as f64;
+    if d <= 0.0 {
+        return None;
+    }
+    let mut points: Vec<FT_Vector> = slice::from_raw_parts(outline.points, n)
+        .iter()
+        .map(|p| FT_Vector { x: p.x << 6, y: p.y << 6 })
+        .collect();
+    let mut tmp = FT_Outline { points: points.as_mut_ptr(), ..*outline };
+    // Symmetric growth: both sides move out by `d`, no anchoring shift.
+    if offset_outline(&mut tmp, d, d, (0.0, 0.0)) != 0 {
+        return None;
+    }
+    Some(points)
 }
 
 pub const FT_GLYPH_FORMAT_BITMAP: c_uint = 0x6269_7473; // 'bits'
@@ -645,7 +691,12 @@ fn parse_maxp_table(data: &[u8]) -> Option<TT_MaxProfile> {
 pub struct FaceContext {
     pub font_data: Vec<u8>,
     pub actual_face_index: u32,
+    /// Vertical pixel size (ppem as a real number, FreeType 26.6 precision).
     pub pixel_size: f32,
+    /// Horizontal pixel size (differs from `pixel_size` for stretched text).
+    pub pixel_size_x: f32,
+    /// Active design-space variation coordinates (`fvar` axis tag, value).
+    pub var_coords: Vec<([u8; 4], f32)>,
     pub last_bitmap_buffer: Vec<u8>,
     pub outline_points: Vec<FT_Vector>,
     pub outline_tags: Vec<c_char>,
@@ -663,87 +714,83 @@ pub struct FaceContext {
     pub maxp_table: Option<Box<TT_MaxProfile>>,
 }
 
+/// Collects a ttf-parser outline into FreeType `FT_Outline` arrays (26.6, y-up).
 struct OutlineAccumulator {
     points: Vec<FT_Vector>,
     tags: Vec<c_char>,
     contours: Vec<c_short>,
-    scale: f32,
+    /// Font units -> 26.6 multipliers.
+    sx: f32,
+    sy: f32,
 }
 
 impl OutlineAccumulator {
-    fn new(scale: f32) -> Self {
+    fn new(scale_x: f32, scale_y: f32) -> Self {
         Self {
             points: Vec::new(),
             tags: Vec::new(),
             contours: Vec::new(),
-            scale,
+            sx: scale_x * 64.0,
+            sy: scale_y * 64.0,
         }
+    }
+
+    #[inline]
+    fn push(&mut self, x: f32, y: f32, tag: c_char) {
+        self.points.push(FT_Vector {
+            x: (x * self.sx).round() as c_long,
+            y: (y * self.sy).round() as c_long,
+        });
+        self.tags.push(tag);
+    }
+
+    fn end_contour(&mut self) {
+        let Some(last) = self.points.len().checked_sub(1) else {
+            return;
+        };
+        let first = self.contours.last().map(|&c| c as usize + 1).unwrap_or(0);
+        if last < first {
+            return;
+        }
+        // ttf-parser repeats the start point to close a contour; FreeType closes implicitly.
+        if last > first && self.tags[last] == 1 && self.points[last].x == self.points[first].x
+            && self.points[last].y == self.points[first].y
+        {
+            self.points.pop();
+            self.tags.pop();
+        }
+        self.contours.push((self.points.len() - 1) as c_short);
     }
 }
 
 impl OutlineBuilder for OutlineAccumulator {
     fn move_to(&mut self, x: f32, y: f32) {
-        if !self.points.is_empty() {
-            let last_idx = (self.points.len() - 1) as c_short;
-            if self.contours.last() != Some(&last_idx) {
-                self.contours.push(last_idx);
-            }
+        let first = self.contours.last().map(|&c| c as usize + 1).unwrap_or(0);
+        if self.points.len() > first {
+            self.end_contour();
         }
-        self.points.push(FT_Vector {
-            x: (x * self.scale * 64.0) as c_long,
-            y: (y * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(1); // On-curve
+        self.push(x, y, 1);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.points.push(FT_Vector {
-            x: (x * self.scale * 64.0) as c_long,
-            y: (y * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(1); // On-curve
+        self.push(x, y, 1);
     }
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.points.push(FT_Vector {
-            x: (x1 * self.scale * 64.0) as c_long,
-            y: (y1 * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(0); // Off-curve conic
-
-        self.points.push(FT_Vector {
-            x: (x * self.scale * 64.0) as c_long,
-            y: (y * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(1); // On-curve
+        self.push(x1, y1, 0);
+        self.push(x, y, 1);
     }
 
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.points.push(FT_Vector {
-            x: (x1 * self.scale * 64.0) as c_long,
-            y: (y1 * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(2); // Off-curve cubic
-
-        self.points.push(FT_Vector {
-            x: (x2 * self.scale * 64.0) as c_long,
-            y: (y2 * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(2); // Off-curve cubic
-
-        self.points.push(FT_Vector {
-            x: (x * self.scale * 64.0) as c_long,
-            y: (y * self.scale * 64.0) as c_long,
-        });
-        self.tags.push(1); // On-curve
+        self.push(x1, y1, 2);
+        self.push(x2, y2, 2);
+        self.push(x, y, 1);
     }
 
     fn close(&mut self) {
-        if !self.points.is_empty() {
-            let last_idx = (self.points.len() - 1) as c_short;
-            if self.contours.last() != Some(&last_idx) {
-                self.contours.push(last_idx);
-            }
+        let first = self.contours.last().map(|&c| c as usize + 1).unwrap_or(0);
+        if self.points.len() > first {
+            self.end_contour();
         }
     }
 }
@@ -1031,9 +1078,24 @@ fn init_face_from_bytes(
     }
 
     let actual_index = (face_index.max(0) & 0xFFFF) as u32;
+    let instance_index = ((face_index.max(0) >> 16) & 0x7FFF) as usize;
+    let mut instance_coords: Vec<([u8; 4], f32)> = Vec::new();
+    let named_instance_count: c_long;
     let (num_glyphs, units_per_em, ascender, descender, family_name, style_name, is_italic, is_bold, is_mono, is_var, sfnt_names, os2_table, head_table, hhea_table, post_table, maxp_table) =
         match HoneyFace::from_slice(&font_bytes, actual_index) {
             Ok(f) => {
+                let instances = f.named_instances();
+                named_instance_count = instances.len() as c_long;
+                let mut instance_style = None;
+                if instance_index > 0 {
+                    // FreeType semantics: face_index bits 16-30 select named instance N-1.
+                    let Some(inst) = instances.get(instance_index - 1) else {
+                        return 6; // FT_Err_Invalid_Argument
+                    };
+                    let axes = f.variation_axes();
+                    instance_coords = axes.iter().zip(inst.coords.iter()).map(|(a, &v)| (a.tag, v)).collect();
+                    instance_style = f.name_string(inst.subfamily_name_id);
+                }
                 let base_ptr = font_bytes.as_ptr() as usize;
                 let mut names = Vec::new();
                 for name in f.raw_face().names() {
@@ -1052,7 +1114,7 @@ fn init_face_from_bytes(
                 let fam = f.family_name().unwrap_or_else(|| "Honey Font".to_string());
                 let is_it = f.is_italic();
                 let is_bld = f.is_bold();
-                let sty = f.style_name().unwrap_or_else(|| {
+                let sty = instance_style.or_else(|| f.style_name()).unwrap_or_else(|| {
                     if is_it && is_bld {
                         "Bold Italic".to_string()
                     } else if is_it {
@@ -1115,6 +1177,8 @@ fn init_face_from_bytes(
         font_data: font_bytes,
         actual_face_index: actual_index,
         pixel_size: 16.0,
+        pixel_size_x: 16.0,
+        var_coords: instance_coords,
         last_bitmap_buffer: Vec::new(),
         outline_points: Vec::new(),
         outline_tags: Vec::new(),
@@ -1203,7 +1267,8 @@ fn init_face_from_bytes(
         computed_face_flags |= FT_FACE_FLAG_MULTIPLE_MASTERS | FT_FACE_FLAG_VARIATION;
     }
 
-    let mut computed_style_flags: c_long = 0;
+    // FreeType stores the number of named instances in bits 16-30 of style_flags.
+    let mut computed_style_flags: c_long = (named_instance_count & 0x7FFF) << 16;
     if is_italic || style_name.to_lowercase().contains("italic") || style_name.to_lowercase().contains("oblique") {
         computed_style_flags |= FT_STYLE_FLAG_ITALIC;
     }
@@ -1298,6 +1363,50 @@ pub extern "C" fn FT_Done_Face(face: *mut FT_FaceRec) -> c_int {
     0
 }
 
+/// FreeType `FT_DivFix`: (a << 16) / b with rounding to nearest.
+fn ft_div_fix(a: c_long, b: c_long) -> c_long {
+    if b == 0 {
+        return 0x7FFF_FFFF;
+    }
+    let (a, b) = (a as i64, b as i64);
+    let q = ((a.abs() << 16) + b.abs() / 2) / b.abs();
+    (if (a < 0) != (b < 0) { -q } else { q }) as c_long
+}
+
+/// FreeType `FT_MulFix`: (a * b) >> 16 with rounding to nearest.
+fn ft_mul_fix(a: c_long, b: c_long) -> c_long {
+    let p = a as i64 * b as i64;
+    let r = (p.abs() + 0x8000) >> 16;
+    (if p < 0 { -r } else { r }) as c_long
+}
+
+/// Apply a nominal size given in 26.6 pixels, mirroring `FT_Request_Size` +
+/// `ft_recompute_scaled_metrics` (scales in 16.16, grid-fitted global metrics).
+unsafe fn apply_size_26_6(face: *mut FT_FaceRec, width_26_6: c_long, height_26_6: c_long) -> c_int {
+    let ctx = (*face).internal;
+    if ctx.is_null() || width_26_6 <= 0 || height_26_6 <= 0 {
+        return 0x17; // FT_Err_Invalid_Pixel_Size
+    }
+    let upem = (*face).units_per_EM.max(1) as c_long;
+    let x_scale = ft_div_fix(width_26_6, upem);
+    let y_scale = ft_div_fix(height_26_6, upem);
+
+    (*ctx).pixel_size_x = width_26_6 as f32 / 64.0;
+    (*ctx).pixel_size = height_26_6 as f32 / 64.0;
+
+    let m = &mut (*ctx).size_obj.metrics;
+    m.x_ppem = ((width_26_6 + 32) >> 6) as c_ushort;
+    m.y_ppem = ((height_26_6 + 32) >> 6) as c_ushort;
+    m.x_scale = x_scale;
+    m.y_scale = y_scale;
+    // GRID_FIT_METRICS (FreeType default): ceil ascender, floor descender, round the rest.
+    m.ascender = (ft_mul_fix((*face).ascender as c_long, y_scale) + 63) & !63;
+    m.descender = ft_mul_fix((*face).descender as c_long, y_scale) & !63;
+    m.height = (ft_mul_fix((*face).height as c_long, y_scale) + 32) & !63;
+    m.max_advance = (ft_mul_fix((*face).max_advance_width as c_long, x_scale) + 32) & !63;
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn FT_Set_Pixel_Sizes(
     face: *mut FT_FaceRec,
@@ -1305,67 +1414,44 @@ pub extern "C" fn FT_Set_Pixel_Sizes(
     pixel_height: c_uint,
 ) -> c_int {
     if face.is_null() {
-        return 1;
+        return 0x23; // FT_Err_Invalid_Face_Handle
     }
-    let target = if pixel_height > 0 {
-        pixel_height as f32
-    } else {
-        pixel_width as f32
+    let (w, h) = match (pixel_width, pixel_height) {
+        (0, 0) => (1, 1),
+        (0, h) => (h, h),
+        (w, 0) => (w, w),
+        (w, h) => (w, h),
     };
-
-    unsafe {
-        let ctx = (*face).internal;
-        if !ctx.is_null() {
-            let px = target.max(4.0);
-            (*ctx).pixel_size = px;
-            let upem = (*face).units_per_EM.max(1) as f32;
-            let scale_16 = ((px / upem) * 65536.0) as c_long;
-            (*ctx).size_obj.metrics.x_ppem = px as c_ushort;
-            (*ctx).size_obj.metrics.y_ppem = px as c_ushort;
-            (*ctx).size_obj.metrics.x_scale = scale_16;
-            (*ctx).size_obj.metrics.y_scale = scale_16;
-            (*ctx).size_obj.metrics.ascender = (((*face).ascender as f32 / upem) * px * 64.0) as c_long;
-            (*ctx).size_obj.metrics.descender = (((*face).descender as f32 / upem) * px * 64.0) as c_long;
-            (*ctx).size_obj.metrics.height = (((*face).height as f32 / upem) * px * 64.0) as c_long;
-            (*ctx).size_obj.metrics.max_advance = (((*face).max_advance_width as f32 / upem) * px * 64.0) as c_long;
-        }
-    }
-    0
+    unsafe { apply_size_26_6(face, (w as c_long) << 6, (h as c_long) << 6) }
 }
 
 #[no_mangle]
 pub extern "C" fn FT_Set_Char_Size(
     face: *mut FT_FaceRec,
-    _char_width: c_long,
+    char_width: c_long,
     char_height: c_long,
-    _horz_res: c_uint,
+    horz_res: c_uint,
     vert_res: c_uint,
 ) -> c_int {
     if face.is_null() {
-        return 1;
+        return 0x23; // FT_Err_Invalid_Face_Handle
     }
-    let dpi = if vert_res > 0 { vert_res as f32 } else { 72.0 };
-    let pt = (char_height as f32) / 64.0;
-    let px = pt * (dpi / 72.0);
-
-    unsafe {
-        let ctx = (*face).internal;
-        if !ctx.is_null() {
-            let px_clamped = px.max(4.0);
-            (*ctx).pixel_size = px_clamped;
-            let upem = (*face).units_per_EM.max(1) as f32;
-            let scale_16 = ((px_clamped / upem) * 65536.0) as c_long;
-            (*ctx).size_obj.metrics.x_ppem = px_clamped as c_ushort;
-            (*ctx).size_obj.metrics.y_ppem = px_clamped as c_ushort;
-            (*ctx).size_obj.metrics.x_scale = scale_16;
-            (*ctx).size_obj.metrics.y_scale = scale_16;
-            (*ctx).size_obj.metrics.ascender = (((*face).ascender as f32 / upem) * px_clamped * 64.0) as c_long;
-            (*ctx).size_obj.metrics.descender = (((*face).descender as f32 / upem) * px_clamped * 64.0) as c_long;
-            (*ctx).size_obj.metrics.height = ((((*face).ascender - (*face).descender) as f32 / upem) * px_clamped * 64.0) as c_long;
-            (*ctx).size_obj.metrics.max_advance = (((*face).max_advance_width as f32 / upem) * px_clamped * 64.0) as c_long;
-        }
-    }
-    0
+    let (cw, ch) = match (char_width, char_height) {
+        (0, 0) => (64, 64),
+        (0, h) => (h, h),
+        (w, 0) => (w, w),
+        (w, h) => (w, h),
+    };
+    let (hr, vr) = match (horz_res, vert_res) {
+        (0, 0) => (72, 72),
+        (0, v) => (v, v),
+        (h, 0) => (h, h),
+        (h, v) => (h, v),
+    };
+    // FT_REQUEST_WIDTH / FT_REQUEST_HEIGHT: points -> 26.6 pixels with rounding.
+    let w = (cw * hr as c_long + 36) / 72;
+    let h = (ch * vr as c_long + 36) / 72;
+    unsafe { apply_size_26_6(face, w.max(1), h.max(1)) }
 }
 
 #[no_mangle]
@@ -1378,7 +1464,7 @@ pub extern "C" fn FT_Get_Char_Index(face: *mut FT_FaceRec, charcode: c_ulong) ->
         if ctx.is_null() {
             return 0;
         }
-        if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+        if let Some(hf) = ctx_face(ctx) {
             if let Some(ch) = char::from_u32(charcode as u32) {
                 return hf.glyph_index(ch).unwrap_or(0);
             }
@@ -1417,7 +1503,7 @@ pub unsafe extern "C" fn FT_Get_Next_Char(
         }
         return 0;
     }
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+    if let Some(hf) = ctx_face(ctx) {
         let start = (char_code as u32).saturating_add(1);
         for code in start..=0x10FFFF {
             if let Some(ch) = char::from_u32(code) {
@@ -1438,6 +1524,22 @@ pub unsafe extern "C" fn FT_Get_Next_Char(
     0
 }
 
+pub const FT_LOAD_MONOCHROME: c_int = 1 << 12;
+pub const FT_RENDER_MODE_NORMAL: c_uint = 0;
+pub const FT_RENDER_MODE_LIGHT: c_uint = 1;
+pub const FT_RENDER_MODE_MONO: c_uint = 2;
+pub const FT_RENDER_MODE_LCD: c_uint = 3;
+pub const FT_RENDER_MODE_LCD_V: c_uint = 4;
+const FT_OUTLINE_REVERSE_FILL: c_int = 0x4;
+const FT_OUTLINE_HIGH_PRECISION: c_int = 0x100;
+const FT_ERR_INVALID_GLYPH_INDEX: c_int = 0x10;
+const FT_ERR_INVALID_GLYPH_FORMAT: c_int = 0x0D;
+const FT_ERR_INVALID_OUTLINE: c_int = 0x14;
+const FT_ERR_INVALID_HANDLE: c_int = 0x23;
+const FT_ERR_RASTER_OVERFLOW: c_int = 0x62;
+/// Largest bitmap edge Honey will rasterize (matches FreeType's 32767 coordinate limit headroom).
+const MAX_BITMAP_EDGE: c_long = 16384;
+
 #[no_mangle]
 pub unsafe extern "C" fn FT_Load_Glyph(
     face: *mut FT_FaceRec,
@@ -1445,53 +1547,107 @@ pub unsafe extern "C" fn FT_Load_Glyph(
     load_flags: c_int,
 ) -> c_int {
     if face.is_null() {
-        return 1;
+        return FT_ERR_INVALID_HANDLE;
     }
     let slot = (*face).glyph;
-    if slot.is_null() {
-        return 1;
-    }
     let ctx = (*face).internal;
-    if ctx.is_null() {
-        return 1;
+    if slot.is_null() || ctx.is_null() {
+        return FT_ERR_INVALID_HANDLE;
+    }
+    let Some(hf) = ctx_face(ctx) else {
+        return FT_ERR_INVALID_HANDLE;
+    };
+    if glyph_index as c_long >= (*face).num_glyphs {
+        return FT_ERR_INVALID_GLYPH_INDEX;
     }
 
-    (*slot).glyph_index = glyph_index;
-    let scale = (*ctx).pixel_size / ((*face).units_per_EM.max(1) as f32);
+    let no_scale = (load_flags & FT_LOAD_NO_SCALE) != 0;
+    let x_scale = (*ctx).size_obj.metrics.x_scale;
+    let y_scale = (*ctx).size_obj.metrics.y_scale;
+    // Font units -> pixels. x_scale/y_scale are 16.16 multipliers producing 26.6 values.
+    let (px_per_unit_x, px_per_unit_y) = if no_scale {
+        (1.0 / 64.0, 1.0 / 64.0)
+    } else {
+        (x_scale as f32 / 65536.0 / 64.0, y_scale as f32 / 65536.0 / 64.0)
+    };
 
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
-        let mut accum = OutlineAccumulator::new(scale);
-        let _ = hf.outline_glyph(glyph_index, &mut accum);
-        accum.close();
+    let mut accum = OutlineAccumulator::new(px_per_unit_x, px_per_unit_y);
+    let has_cubics = hf.outline_glyph(glyph_index, &mut accum).is_some() && accum.tags.contains(&2);
+    accum.close();
+    (*ctx).outline_points = accum.points;
+    (*ctx).outline_tags = accum.tags;
+    (*ctx).outline_contours = accum.contours;
 
-        (*ctx).outline_points = accum.points;
-        (*ctx).outline_tags = accum.tags;
-        (*ctx).outline_contours = accum.contours;
+    let s = &mut *slot;
+    s.glyph_index = glyph_index;
+    s.format = FT_GLYPH_FORMAT_OUTLINE;
+    s.outline.n_points = (*ctx).outline_points.len() as c_short;
+    s.outline.n_contours = (*ctx).outline_contours.len() as c_short;
+    s.outline.points = (*ctx).outline_points.as_mut_ptr();
+    s.outline.tags = (*ctx).outline_tags.as_mut_ptr();
+    s.outline.contours = (*ctx).outline_contours.as_mut_ptr();
+    s.outline.flags = if has_cubics { FT_OUTLINE_REVERSE_FILL } else { 0 }
+        | if (*ctx).size_obj.metrics.y_ppem < 36 { FT_OUTLINE_HIGH_PRECISION } else { 0 };
+    s.bitmap.width = 0;
+    s.bitmap.rows = 0;
+    s.bitmap.pitch = 0;
+    s.bitmap.buffer = ptr::null_mut();
+    s.bitmap_left = 0;
+    s.bitmap_top = 0;
+    s.lsb_delta = 0;
+    s.rsb_delta = 0;
 
-        (*slot).outline.n_points = (*ctx).outline_points.len() as c_short;
-        (*slot).outline.n_contours = (*ctx).outline_contours.len() as c_short;
-        (*slot).outline.points = (*ctx).outline_points.as_mut_ptr();
-        (*slot).outline.tags = (*ctx).outline_tags.as_mut_ptr();
-        (*slot).outline.contours = (*ctx).outline_contours.as_mut_ptr();
-        (*slot).outline.flags = 0x01;
-
-        let metrics = hf.glyph_metrics(glyph_index, (*ctx).pixel_size);
-        (*slot).metrics.width = (metrics.width as c_long) << 6;
-        (*slot).metrics.height = (metrics.height as c_long) << 6;
-        (*slot).metrics.horiBearingX = (metrics.left as c_long) << 6;
-        (*slot).metrics.horiBearingY = (metrics.top as c_long) << 6;
-        (*slot).metrics.horiAdvance = (metrics.advance * 64.0).round() as c_long;
-        (*slot).linearHoriAdvance = (metrics.advance * 65536.0).round() as c_long;
-        (*slot).advance.x = (metrics.advance * 64.0).round() as c_long;
-        (*slot).advance.y = 0;
-        (*slot).format = FT_GLYPH_FORMAT_OUTLINE;
-
-        if (load_flags & FT_LOAD_RENDER) != 0 {
-            return FT_Render_Glyph(slot, 0);
-        }
-        return 0;
+    // Advances: unhinted, fractional (Quartz rule 2), FreeType fixed-point arithmetic.
+    let adv_units = hf.glyph_hor_advance(glyph_index).unwrap_or(0) as c_long;
+    if no_scale {
+        s.linearHoriAdvance = adv_units;
+        s.advance = FT_Vector { x: adv_units, y: 0 };
+    } else {
+        s.linearHoriAdvance = ((adv_units as i64 * x_scale as i64 + 32) / 64) as c_long;
+        s.advance = FT_Vector { x: ft_mul_fix(adv_units, x_scale), y: 0 };
     }
-    1
+    let face_height = if no_scale {
+        (*face).height as c_long
+    } else {
+        ft_mul_fix((*face).height as c_long, y_scale)
+    };
+    s.linearVertAdvance = face_height << 10;
+
+    // FT_Set_Transform applies to every subsequently loaded outline and its advance.
+    if let Some(m) = (*ctx).transform_matrix {
+        let mut matrix = m;
+        FT_Outline_Transform(&mut s.outline, &mut matrix);
+        let adv = s.advance;
+        s.advance.x = ft_mul_fix(adv.x, m.xx) + ft_mul_fix(adv.y, m.xy);
+        s.advance.y = ft_mul_fix(adv.x, m.yx) + ft_mul_fix(adv.y, m.yy);
+    }
+    if let Some(d) = (*ctx).transform_delta {
+        FT_Outline_Translate(&mut s.outline, d.x, d.y);
+    }
+
+    // Glyph metrics from the (transformed) control box, grid-fitted like FreeType.
+    let mut cbox = FT_BBox::default();
+    FT_Outline_Get_CBox(&mut s.outline, &mut cbox);
+    let (x0, y0, x1, y1) = if s.outline.n_points > 0 {
+        (cbox.xMin & !63, cbox.yMin & !63, (cbox.xMax + 63) & !63, (cbox.yMax + 63) & !63)
+    } else {
+        (0, 0, 0, 0)
+    };
+    s.metrics.width = x1 - x0;
+    s.metrics.height = y1 - y0;
+    s.metrics.horiBearingX = x0;
+    s.metrics.horiBearingY = y1;
+    s.metrics.horiAdvance = s.advance.x;
+    s.metrics.vertBearingX = x0 - s.advance.x / 2;
+    s.metrics.vertBearingY = (face_height - s.metrics.height) / 2;
+    s.metrics.vertAdvance = face_height;
+
+    if (load_flags & FT_LOAD_RENDER) != 0 {
+        let target = ((load_flags >> 16) & 15) as c_uint;
+        let mode = if (load_flags & FT_LOAD_MONOCHROME) != 0 { FT_RENDER_MODE_MONO } else { target };
+        return FT_Render_Glyph(slot, mode);
+    }
+    0
 }
 
 #[no_mangle]
@@ -1500,99 +1656,321 @@ pub extern "C" fn FT_Load_Char(face: *mut FT_FaceRec, char_code: c_ulong, load_f
     unsafe { FT_Load_Glyph(face, gid, load_flags) }
 }
 
-#[no_mangle]
-pub extern "C" fn FT_Render_Glyph(slot: *mut FT_GlyphSlotRec, _render_mode: c_uint) -> c_int {
-    if slot.is_null() {
-        return 1;
+// -------------------------------------------------------------------------
+// Outline geometry core shared by every raster entry point
+// -------------------------------------------------------------------------
+
+/// One drawing operation produced by FreeType outline decomposition (26.6, y-up).
+#[derive(Clone, Copy)]
+enum OutlineOp {
+    Move(FT_Vector),
+    Line(FT_Vector),
+    Conic(FT_Vector, FT_Vector),
+    Cubic(FT_Vector, FT_Vector, FT_Vector),
+}
+
+/// Walk an `FT_Outline` with exact `FT_Outline_Decompose` semantics: implied on-curve midpoints
+/// between consecutive conic controls, contours starting on an off-curve point, and an explicit
+/// closing segment for every contour. `emit` may abort the walk by returning non-zero.
+unsafe fn walk_outline<F: FnMut(OutlineOp) -> c_int>(outline: &FT_Outline, mut emit: F) -> c_int {
+    let n_points = outline.n_points.max(0) as usize;
+    let n_contours = outline.n_contours.max(0) as usize;
+    if n_points == 0 || n_contours == 0 {
+        return 0;
     }
-    unsafe {
-        let face = (*slot).face;
-        if face.is_null() {
-            return 1;
+    if outline.points.is_null() || outline.tags.is_null() || outline.contours.is_null() {
+        return FT_ERR_INVALID_OUTLINE;
+    }
+    let pts = slice::from_raw_parts(outline.points, n_points);
+    let tags = slice::from_raw_parts(outline.tags, n_points);
+    let ends = slice::from_raw_parts(outline.contours, n_contours);
+    let tag = |i: usize| match (tags[i] as u8) & 3 {
+        1 => 1u8, // on
+        0 => 0u8, // conic
+        _ => 2u8, // cubic
+    };
+    let mid = |a: FT_Vector, b: FT_Vector| FT_Vector { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+
+    macro_rules! emit {
+        ($op:expr) => {{
+            let e = emit($op);
+            if e != 0 {
+                return e;
+            }
+        }};
+    }
+
+    let mut first = 0usize;
+    for &end in ends {
+        let last = end as isize;
+        if last < first as isize || last as usize >= n_points {
+            return FT_ERR_INVALID_OUTLINE;
         }
-        let ctx = (*face).internal;
-        if ctx.is_null() {
-            return 1;
+        let mut limit = last as usize;
+        let mut v_start = pts[first];
+        let mut i = first + 1;
+        match tag(first) {
+            1 => {}
+            0 => {
+                // Contour starts on a conic control point.
+                if tag(limit) == 1 {
+                    v_start = pts[limit];
+                    limit -= 1;
+                } else {
+                    v_start = mid(v_start, pts[limit]);
+                }
+                i = first;
+            }
+            _ => return FT_ERR_INVALID_OUTLINE,
         }
+        emit!(OutlineOp::Move(v_start));
 
-        let gid = (*slot).glyph_index;
-        let px_size = (*ctx).pixel_size;
-        let profile = get_active_profile();
-
-        if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
-            if let Some((bmp, left, top, adv)) = hf.render_glyph_with_profile(gid, px_size, 0.0, 0.0, profile) {
-                // Row stride/pitch MUST be divisible by 4 for Cairo/Pango image surfaces
-                let pitch = ((bmp.width + 3) & !3) as usize;
-                let height = bmp.height as usize;
-                let padded_len = pitch * height;
-
-                (*ctx).last_bitmap_buffer.clear();
-                (*ctx).last_bitmap_buffer.resize(padded_len, 0);
-
-                if bmp.width > 0 && height > 0 {
-                    for y in 0..height {
-                        let src_start = y * (bmp.width as usize);
-                        let dst_start = y * pitch;
-                        ptr::copy_nonoverlapping(
-                            bmp.buffer.as_ptr().add(src_start),
-                            (*ctx).last_bitmap_buffer.as_mut_ptr().add(dst_start),
-                            bmp.width as usize,
-                        );
+        let mut closed = false;
+        while i <= limit && !closed {
+            match tag(i) {
+                1 => {
+                    emit!(OutlineOp::Line(pts[i]));
+                    i += 1;
+                }
+                0 => {
+                    let mut ctrl = pts[i];
+                    i += 1;
+                    loop {
+                        if i > limit {
+                            emit!(OutlineOp::Conic(ctrl, v_start));
+                            closed = true;
+                            break;
+                        }
+                        let v = pts[i];
+                        match tag(i) {
+                            1 => {
+                                emit!(OutlineOp::Conic(ctrl, v));
+                                i += 1;
+                                break;
+                            }
+                            0 => {
+                                emit!(OutlineOp::Conic(ctrl, mid(ctrl, v)));
+                                ctrl = v;
+                                i += 1;
+                            }
+                            _ => return FT_ERR_INVALID_OUTLINE,
+                        }
                     }
                 }
+                _ => {
+                    if i + 1 > limit || tag(i + 1) != 2 {
+                        return FT_ERR_INVALID_OUTLINE;
+                    }
+                    let (c1, c2) = (pts[i], pts[i + 1]);
+                    i += 2;
+                    if i <= limit {
+                        emit!(OutlineOp::Cubic(c1, c2, pts[i]));
+                        i += 1;
+                    } else {
+                        emit!(OutlineOp::Cubic(c1, c2, v_start));
+                        closed = true;
+                    }
+                }
+            }
+        }
+        if !closed {
+            emit!(OutlineOp::Line(v_start));
+        }
+        first = last as usize + 1;
+    }
+    0
+}
 
-                (*slot).bitmap.width = bmp.width as c_uint;
-                (*slot).bitmap.rows = bmp.height as c_uint;
-                (*slot).bitmap.pitch = pitch as c_int;
-                (*slot).bitmap.buffer = if padded_len > 0 {
-                    (*ctx).last_bitmap_buffer.as_mut_ptr()
-                } else {
-                    ptr::null_mut()
-                };
-                (*slot).bitmap.num_grays = 256;
-                (*slot).bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+/// Integer pixel box (left, top, width, height) enclosing an outline's control box.
+unsafe fn outline_pixel_box(outline: &FT_Outline, units: c_long) -> Result<(c_long, c_long, usize, usize), c_int> {
+    if outline.n_points <= 0 {
+        return Ok((0, 0, 0, 0));
+    }
+    let mut cbox = FT_BBox::default();
+    FT_Outline_Get_CBox(outline as *const FT_Outline as *mut FT_Outline, &mut cbox);
+    let left = cbox.xMin.div_euclid(units);
+    let bottom = cbox.yMin.div_euclid(units);
+    let right = (cbox.xMax + units - 1).div_euclid(units);
+    let top = (cbox.yMax + units - 1).div_euclid(units);
+    let (w, h) = (right - left, top - bottom);
+    if w > MAX_BITMAP_EDGE || h > MAX_BITMAP_EDGE {
+        return Err(FT_ERR_RASTER_OVERFLOW);
+    }
+    Ok((left, top, w.max(0) as usize, h.max(0) as usize))
+}
 
-                (*slot).bitmap_left = left;
-                (*slot).bitmap_top = top;
-                (*slot).advance.x = (adv * 64.0).round() as c_long;
-                (*slot).advance.y = 0;
-                (*slot).metrics.width = (bmp.width as c_long) << 6;
-                (*slot).metrics.height = (bmp.height as c_long) << 6;
-                (*slot).metrics.horiBearingX = (left as c_long) << 6;
-                (*slot).metrics.horiBearingY = (top as c_long) << 6;
-                (*slot).metrics.horiAdvance = (adv * 64.0).round() as c_long;
-                (*slot).linearHoriAdvance = (adv * 65536.0).round() as c_long;
-                (*slot).format = FT_GLYPH_FORMAT_BITMAP;
+/// Rasterize an outline into a top-down `width x height` coverage mask whose top-left pixel
+/// corner sits at integer pixel coordinates (`left`, `top`) in outline space (y-up).
+unsafe fn rasterize_outline(
+    outline: &FT_Outline,
+    left: c_long,
+    top: c_long,
+    width: usize,
+    height: usize,
+    units: c_long,
+) -> Result<Vec<u8>, c_int> {
+    let mut path = GlyphOutline::new();
+    path.segments.reserve(outline.n_points.max(0) as usize + outline.n_contours.max(0) as usize);
+    let (lf, tf) = (left as f32, top as f32);
+    let u = units as f64;
+    let map = |v: FT_Vector| ((v.x as f64 / u) as f32 - lf, tf - (v.y as f64 / u) as f32);
+    let err = walk_outline(outline, |op| {
+        match op {
+            OutlineOp::Move(p) => {
+                let (x, y) = map(p);
+                path.move_to(x, y);
+            }
+            OutlineOp::Line(p) => {
+                let (x, y) = map(p);
+                path.line_to(x, y);
+            }
+            OutlineOp::Conic(c, p) => {
+                let ((cx, cy), (x, y)) = (map(c), map(p));
+                path.quad_to(cx, cy, x, y);
+            }
+            OutlineOp::Cubic(c1, c2, p) => {
+                let ((ax, ay), (bx, by), (x, y)) = (map(c1), map(c2), map(p));
+                path.cubic_to(ax, ay, bx, by, x, y);
+            }
+        }
+        0
+    });
+    if err != 0 {
+        return Err(err);
+    }
+    Ok(QuartzRasterizer::new(width, height).rasterize(&path).buffer)
+}
 
-                return 0;
-            } else {
-                // Empty glyph (e.g. whitespace, control character, zero-contour outline)
-                let upem = (*face).units_per_EM.max(1) as f32;
-                let adv = hf.glyph_hor_advance(gid).unwrap_or(0) as f32 * (px_size / upem);
-                (*ctx).last_bitmap_buffer.clear();
-                (*slot).bitmap.width = 0;
-                (*slot).bitmap.rows = 0;
-                (*slot).bitmap.pitch = 0;
-                (*slot).bitmap.buffer = ptr::null_mut();
-                (*slot).bitmap.num_grays = 256;
-                (*slot).bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
-                (*slot).bitmap_left = 0;
-                (*slot).bitmap_top = 0;
-                (*slot).advance.x = (adv * 64.0).round() as c_long;
-                (*slot).advance.y = 0;
-                (*slot).metrics.width = 0;
-                (*slot).metrics.height = 0;
-                (*slot).metrics.horiBearingX = 0;
-                (*slot).metrics.horiBearingY = 0;
-                (*slot).metrics.horiAdvance = (adv * 64.0).round() as c_long;
-                (*slot).linearHoriAdvance = (adv * 65536.0).round() as c_long;
-                (*slot).format = FT_GLYPH_FORMAT_BITMAP;
+/// Output layout requested by the client for a rendered glyph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitmapLayout {
+    Gray,
+    Mono,
+    /// FT_RENDER_MODE_LCD: three horizontal samples per pixel.
+    Lcd,
+    /// FT_RENDER_MODE_LCD_V: three vertical samples per pixel.
+    LcdV,
+}
 
-                return 0;
+impl BitmapLayout {
+    fn from_render_mode(mode: c_uint) -> Self {
+        match mode {
+            FT_RENDER_MODE_MONO => Self::Mono,
+            FT_RENDER_MODE_LCD => Self::Lcd,
+            FT_RENDER_MODE_LCD_V => Self::LcdV,
+            _ => Self::Gray,
+        }
+    }
+
+    /// (bitmap.width, bitmap.rows, bitmap.pitch, pixel_mode, num_grays) for a w x h glyph box.
+    fn geometry(self, w: usize, h: usize) -> (usize, usize, usize, c_uchar, c_ushort) {
+        match self {
+            Self::Gray => (w, h, (w + 3) & !3, FT_PIXEL_MODE_GRAY, 256),
+            Self::Mono => (w, h, ((w + 15) >> 4) << 1, FT_PIXEL_MODE_MONO, 2),
+            Self::Lcd => (w * 3, h, (w * 3 + 3) & !3, FT_PIXEL_MODE_LCD, 256),
+            Self::LcdV => (w, h * 3, (w + 3) & !3, FT_PIXEL_MODE_LCD_V, 256),
+        }
+    }
+}
+
+/// Encode a w x h coverage mask into `dst` (pre-zeroed, `pitch * rows` bytes) for `layout`.
+///
+/// LCD layouts honour the ABI contract (Qt/Cairo/Skia read 3 samples per pixel) but carry
+/// identical R=G=B coverage: universal grayscale, no chromatic fringes (Quartz rule 4).
+fn encode_mask(layout: BitmapLayout, mask: &[u8], w: usize, h: usize, pitch: usize, dst: &mut [u8]) {
+    if layout == BitmapLayout::Mono {
+        pack_mono(mask, w, h, pitch, dst);
+        return;
+    }
+    for (y, src) in mask.chunks_exact(w).enumerate() {
+        match layout {
+            BitmapLayout::Gray => dst[y * pitch..y * pitch + w].copy_from_slice(src),
+            BitmapLayout::Lcd => {
+                let row = &mut dst[y * pitch..y * pitch + w * 3];
+                for (px, &v) in row.chunks_exact_mut(3).zip(src) {
+                    px.fill(v);
+                }
+            }
+            BitmapLayout::LcdV => {
+                for k in 0..3 {
+                    let r = (y * 3 + k) * pitch;
+                    dst[r..r + w].copy_from_slice(src);
+                }
+            }
+            BitmapLayout::Mono => unreachable!(),
+        }
+    }
+}
+
+/// Pack an 8-bit coverage mask into FreeType's 1-bit MSB-first layout (threshold at 50%).
+fn pack_mono(mask: &[u8], width: usize, height: usize, pitch: usize, dst: &mut [u8]) {
+    for y in 0..height {
+        for x in 0..width {
+            if mask[y * width + x] >= 128 {
+                dst[y * pitch + (x >> 3)] |= 0x80 >> (x & 7);
             }
         }
     }
-    1
+}
+
+#[no_mangle]
+pub extern "C" fn FT_Render_Glyph(slot: *mut FT_GlyphSlotRec, render_mode: c_uint) -> c_int {
+    if slot.is_null() {
+        return FT_ERR_INVALID_HANDLE;
+    }
+    unsafe {
+        let s = &mut *slot;
+        if s.format == FT_GLYPH_FORMAT_BITMAP {
+            return 0;
+        }
+        if s.format != FT_GLYPH_FORMAT_OUTLINE {
+            return FT_ERR_INVALID_GLYPH_FORMAT;
+        }
+        let face = s.face;
+        if face.is_null() || (*face).internal.is_null() {
+            return FT_ERR_INVALID_HANDLE;
+        }
+        let ctx = &mut *(*face).internal;
+
+        // Rasterize the slot outline itself so client-side FT_Outline_Translate (subpixel
+        // positioning), FT_Outline_Transform, FT_Set_Transform and emboldening are honoured.
+        let layout = BitmapLayout::from_render_mode(render_mode);
+        // Quartz font smoothing (geometric dilation) for anti-aliased output; MONO stays exact.
+        let mut dilated = if layout == BitmapLayout::Mono { None } else { quartz_dilated_points(&s.outline) };
+        let (outline, units) = match dilated.as_mut() {
+            Some(p) => (FT_Outline { points: p.as_mut_ptr(), ..s.outline }, DILATED_UNITS_PER_PX),
+            None => (FT_Outline { ..s.outline }, 64),
+        };
+        let (left, top, width, height) = match outline_pixel_box(&outline, units) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        let (bw, rows, pitch, pixel_mode, num_grays) = layout.geometry(width, height);
+        ctx.last_bitmap_buffer.clear();
+        if width > 0 && height > 0 {
+            let mask = match rasterize_outline(&outline, left, top, width, height, units) {
+                Ok(m) => m,
+                Err(e) => return e,
+            };
+            ctx.last_bitmap_buffer.resize(pitch * rows, 0);
+            encode_mask(layout, &mask, width, height, pitch, &mut ctx.last_bitmap_buffer);
+        }
+
+        s.bitmap.width = bw as c_uint;
+        s.bitmap.rows = rows as c_uint;
+        s.bitmap.pitch = if rows > 0 { pitch as c_int } else { 0 };
+        s.bitmap.buffer = if ctx.last_bitmap_buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            ctx.last_bitmap_buffer.as_mut_ptr()
+        };
+        s.bitmap.num_grays = num_grays;
+        s.bitmap.pixel_mode = pixel_mode;
+        s.bitmap_left = left as c_int;
+        s.bitmap_top = top as c_int;
+        s.format = FT_GLYPH_FORMAT_BITMAP;
+        0
+    }
 }
 
 // =========================================================================
@@ -1617,7 +1995,7 @@ pub unsafe extern "C" fn FT_Load_Sfnt_Table(
     let tag_u32 = tag as u32;
     let tag_bytes = tag_u32.to_be_bytes();
 
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+    if let Some(hf) = ctx_face(ctx) {
         if let Some(table) = hf.table_data(tag_bytes) {
             let table_len = table.len();
             if buffer.is_null() {
@@ -1769,7 +2147,7 @@ pub unsafe extern "C" fn FT_Get_Kerning(
     if ctx.is_null() {
         return 0;
     }
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+    if let Some(hf) = ctx_face(ctx) {
         if let Some(kern_data) = hf.table_data(*b"kern") {
             if kern_data.len() >= 18 {
                 let n_pairs = u16::from_be_bytes([kern_data[10], kern_data[11]]) as usize;
@@ -1808,7 +2186,7 @@ pub unsafe extern "C" fn FT_Get_Advance(
     if ctx.is_null() {
         return 1;
     }
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+    if let Some(hf) = ctx_face(ctx) {
         let upem = hf.units_per_em().max(1) as f32;
         let scale = (*ctx).pixel_size / upem;
         let adv = hf.glyph_hor_advance(gindex).unwrap_or(0) as f32 * scale;
@@ -1856,7 +2234,7 @@ pub unsafe extern "C" fn FT_Get_Postscript_Name(face: *mut FT_FaceRec) -> *const
     if ctx.is_null() {
         return (*face).family_name;
     }
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+    if let Some(hf) = ctx_face(ctx) {
         if let Some(ps) = hf.postscript_name() {
             if let Ok(c_ps) = CString::new(ps) {
                 return c_ps.into_raw();
@@ -1880,7 +2258,7 @@ pub unsafe extern "C" fn FT_Get_Glyph_Name(
     if ctx.is_null() {
         return 1;
     }
-    if let Ok(hf) = HoneyFace::from_slice(&(*ctx).font_data, (*ctx).actual_face_index) {
+    if let Some(hf) = ctx_face(ctx) {
         if let Some(name) = hf.glyph_name(glyph_index) {
             let bytes = name.as_bytes();
             let len = bytes.len().min(buffer_max as usize - 1);
@@ -1975,84 +2353,18 @@ pub unsafe extern "C" fn FT_Outline_Decompose(
     user_data: *mut c_void,
 ) -> c_int {
     if outline.is_null() || func_interface.is_null() {
-        return 1;
+        return FT_ERR_INVALID_OUTLINE;
     }
-    let n_contours = (*outline).n_contours as usize;
-    let n_points = (*outline).n_points as usize;
-    if n_contours == 0 || n_points == 0 {
-        return 0;
-    }
-    let points = (*outline).points;
-    let tags = (*outline).tags;
-    let contours = (*outline).contours;
-    if points.is_null() || tags.is_null() || contours.is_null() {
-        return 1;
-    }
-
-    let move_to = (*func_interface).move_to;
-    let line_to = (*func_interface).line_to;
-    let conic_to = (*func_interface).conic_to;
-    let cubic_to = (*func_interface).cubic_to;
-
-    let mut start_idx = 0usize;
-    for c in 0..n_contours {
-        let end_idx = *contours.add(c) as usize;
-        if end_idx >= n_points || start_idx > end_idx {
-            break;
-        }
-
-        let first_pt = points.add(start_idx);
-        if let Some(f) = move_to {
-            let res = f(first_pt, user_data);
-            if res != 0 {
-                return res;
-            }
-        }
-
-        let mut idx = start_idx + 1;
-        while idx <= end_idx {
-            let tag = (*tags.add(idx) as u8) & 0x03;
-            if tag == 1 {
-                if let Some(f) = line_to {
-                    let res = f(points.add(idx), user_data);
-                    if res != 0 {
-                        return res;
-                    }
-                }
-                idx += 1;
-            } else if tag == 0 {
-                let ctrl = points.add(idx);
-                idx += 1;
-                let to = if idx <= end_idx { points.add(idx) } else { first_pt };
-                if let Some(f) = conic_to {
-                    let res = f(ctrl, to, user_data);
-                    if res != 0 {
-                        return res;
-                    }
-                }
-                idx += 1;
-            } else if tag == 2 {
-                let ctrl1 = points.add(idx);
-                idx += 1;
-                if idx <= end_idx {
-                    let ctrl2 = points.add(idx);
-                    idx += 1;
-                    let to = if idx <= end_idx { points.add(idx) } else { first_pt };
-                    if let Some(f) = cubic_to {
-                        let res = f(ctrl1, ctrl2, to, user_data);
-                        if res != 0 {
-                            return res;
-                        }
-                    }
-                    idx += 1;
-                }
-            } else {
-                idx += 1;
-            }
-        }
-        start_idx = end_idx + 1;
-    }
-    0
+    let f = &*func_interface;
+    let shift = f.shift.clamp(0, 31);
+    let delta = f.delta;
+    let tr = |v: FT_Vector| FT_Vector { x: (v.x << shift) - delta, y: (v.y << shift) - delta };
+    walk_outline(&*outline, |op| match op {
+        OutlineOp::Move(p) => f.move_to.map_or(0, |cb| cb(&tr(p), user_data)),
+        OutlineOp::Line(p) => f.line_to.map_or(0, |cb| cb(&tr(p), user_data)),
+        OutlineOp::Conic(c, p) => f.conic_to.map_or(0, |cb| cb(&tr(c), &tr(p), user_data)),
+        OutlineOp::Cubic(a, b, p) => f.cubic_to.map_or(0, |cb| cb(&tr(a), &tr(b), &tr(p), user_data)),
+    })
 }
 
 #[no_mangle]
@@ -2149,14 +2461,129 @@ pub unsafe extern "C" fn FT_Outline_Translate(
     }
 }
 
+/// Signed area of all contours (y-up): positive for counter-clockwise (PostScript) fill.
+unsafe fn outline_signed_area(outline: &FT_Outline) -> i128 {
+    let n_points = outline.n_points.max(0) as usize;
+    let n_contours = outline.n_contours.max(0) as usize;
+    if n_points == 0 || n_contours == 0 || outline.points.is_null() || outline.contours.is_null() {
+        return 0;
+    }
+    let pts = slice::from_raw_parts(outline.points, n_points);
+    let ends = slice::from_raw_parts(outline.contours, n_contours);
+    let mut area: i128 = 0;
+    let mut first = 0usize;
+    for &end in ends {
+        let last = (end.max(0) as usize).min(n_points - 1);
+        if last < first {
+            break;
+        }
+        let mut prev = pts[last];
+        for p in &pts[first..=last] {
+            area += (prev.x as i128) * (p.y as i128) - (p.x as i128) * (prev.y as i128);
+            prev = *p;
+        }
+        first = last + 1;
+    }
+    area
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn FT_Outline_Get_Orientation(outline: *mut FT_Outline) -> c_int {
+    if outline.is_null() {
+        return 0; // FT_ORIENTATION_TRUETYPE
+    }
+    match outline_signed_area(&*outline) {
+        a if a > 0 => 1, // FT_ORIENTATION_POSTSCRIPT
+        a if a < 0 => 0, // FT_ORIENTATION_TRUETYPE
+        _ => 2,          // FT_ORIENTATION_NONE
+    }
+}
+
+/// Clean-room equivalent of `FT_Outline_EmboldenXY`: every edge is pushed outwards along its
+/// normal by half the strength (mitred at the vertices) and the result is shifted by half the
+/// strength so the left/bottom extremes stay anchored, growing width/height by `strength`.
 #[no_mangle]
 pub unsafe extern "C" fn FT_Outline_EmboldenXY(
     outline: *mut FT_Outline,
-    _xstrength: c_long,
-    _ystrength: c_long,
+    xstrength: c_long,
+    ystrength: c_long,
 ) -> c_int {
     if outline.is_null() {
-        return 1;
+        return FT_ERR_INVALID_OUTLINE;
+    }
+    let (hx, hy) = (xstrength as f64 / 2.0, ystrength as f64 / 2.0);
+    offset_outline(&mut *outline, hx, hy, (hx, hy))
+}
+
+/// Push every edge of `o` outwards along its normal by (`hx`, `hy`) 26.6 units (mitred at the
+/// vertices, sub-unit precision) and translate by `shift`; each point is rounded exactly once.
+unsafe fn offset_outline(o: &mut FT_Outline, hx: f64, hy: f64, shift: (f64, f64)) -> c_int {
+    let n_points = o.n_points.max(0) as usize;
+    let n_contours = o.n_contours.max(0) as usize;
+    if n_points == 0 || n_contours == 0 {
+        return 0;
+    }
+    if o.points.is_null() || o.contours.is_null() {
+        return FT_ERR_INVALID_OUTLINE;
+    }
+    let area = outline_signed_area(o);
+    if area == 0 {
+        return 0;
+    }
+    // TrueType (clockwise) outlines keep ink on the right of each edge: outward normal = left.
+    let sign: f64 = if area < 0 { 1.0 } else { -1.0 };
+    let pts = slice::from_raw_parts_mut(o.points, n_points);
+    let ends = slice::from_raw_parts(o.contours, n_contours).to_vec();
+
+    let unit = |ax: f64, ay: f64| -> Option<(f64, f64)> {
+        let len = ax.hypot(ay);
+        (len > 1e-9).then(|| (ax / len, ay / len))
+    };
+
+    let mut first = 0usize;
+    for end in ends {
+        let last = end.max(0) as usize;
+        if last < first || last >= n_points {
+            return FT_ERR_INVALID_OUTLINE;
+        }
+        let orig: Vec<(f64, f64)> = pts[first..=last].iter().map(|p| (p.x as f64, p.y as f64)).collect();
+        let n = orig.len();
+        for k in 0..n {
+            let cur = orig[k];
+            // Nearest distinct neighbours (skip coincident points).
+            let mut prev = None;
+            for step in 1..n {
+                let p = orig[(k + n - step) % n];
+                if let Some(u) = unit(cur.0 - p.0, cur.1 - p.1) {
+                    prev = Some(u);
+                    break;
+                }
+            }
+            let mut next = None;
+            for step in 1..n {
+                let p = orig[(k + step) % n];
+                if let Some(u) = unit(p.0 - cur.0, p.1 - cur.1) {
+                    next = Some(u);
+                    break;
+                }
+            }
+            let (mut dx, mut dy) = (0.0, 0.0);
+            if let (Some(i), Some(o2)) = (prev, next) {
+                let d = i.0 * o2.0 + i.1 * o2.1;
+                // Skip the mitre on near-reversals (> ~160 degrees), like FreeType.
+                if d > -0.9375 {
+                    let nx = sign * -(i.1 + o2.1);
+                    let ny = sign * (i.0 + o2.0);
+                    let q = 1.0 + d;
+                    dx = nx * hx / q;
+                    dy = ny * hy / q;
+                }
+            }
+            let p = &mut pts[first + k];
+            p.x = (cur.0 + shift.0 + dx).round() as c_long;
+            p.y = (cur.1 + shift.1 + dy).round() as c_long;
+        }
+        first = last + 1;
     }
     0
 }
@@ -2169,6 +2596,10 @@ pub unsafe extern "C" fn FT_Outline_Embolden(
     FT_Outline_EmboldenXY(outline, strength, strength)
 }
 
+/// Render an outline into caller-owned bitmap memory (Skia / Gecko glyph path).
+///
+/// Outline coordinates are relative to the bitmap's bottom-left corner. Coverage is merged with
+/// the existing content (max), matching FreeType's span-writer behaviour on cleared targets.
 #[no_mangle]
 pub unsafe extern "C" fn FT_Outline_Get_Bitmap(
     _library: *mut c_void,
@@ -2176,7 +2607,58 @@ pub unsafe extern "C" fn FT_Outline_Get_Bitmap(
     abitmap: *const FT_Bitmap,
 ) -> c_int {
     if outline.is_null() || abitmap.is_null() {
-        return 1;
+        return FT_ERR_INVALID_OUTLINE;
+    }
+    let bmp = &*abitmap;
+    let (width, rows) = (bmp.width as usize, bmp.rows as usize);
+    if width == 0 || rows == 0 || bmp.buffer.is_null() {
+        return 0;
+    }
+    let mono = bmp.pixel_mode == FT_PIXEL_MODE_MONO;
+    if !mono && bmp.pixel_mode != FT_PIXEL_MODE_GRAY {
+        return FT_ERR_INVALID_GLYPH_FORMAT;
+    }
+    if width as c_long > MAX_BITMAP_EDGE || rows as c_long > MAX_BITMAP_EDGE {
+        return FT_ERR_RASTER_OVERFLOW;
+    }
+    let mut dilated = if mono { None } else { quartz_dilated_points(&*outline) };
+    let (source, units) = match dilated.as_mut() {
+        Some(p) => (FT_Outline { points: p.as_mut_ptr(), ..*outline }, DILATED_UNITS_PER_PX),
+        None => (FT_Outline { ..*outline }, 64),
+    };
+    let mask = match rasterize_outline(&source, 0, rows as c_long, width, rows, units) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let pitch = bmp.pitch.unsigned_abs() as usize;
+    let row_ptr = |r: usize| -> *mut u8 {
+        // Negative pitch: the buffer starts with the bottom row.
+        let physical = if bmp.pitch < 0 { rows - 1 - r } else { r };
+        bmp.buffer.add(physical * pitch)
+    };
+    if mono {
+        let needed = (width + 7) >> 3;
+        if pitch < needed {
+            return FT_ERR_INVALID_OUTLINE;
+        }
+        for r in 0..rows {
+            let dst = slice::from_raw_parts_mut(row_ptr(r), needed);
+            for x in 0..width {
+                if mask[r * width + x] >= 128 {
+                    dst[x >> 3] |= 0x80 >> (x & 7);
+                }
+            }
+        }
+    } else {
+        if pitch < width {
+            return FT_ERR_INVALID_OUTLINE;
+        }
+        for r in 0..rows {
+            let dst = slice::from_raw_parts_mut(row_ptr(r), width);
+            for (d, &v) in dst.iter_mut().zip(&mask[r * width..(r + 1) * width]) {
+                *d = (*d).max(v);
+            }
+        }
     }
     0
 }
@@ -2319,147 +2801,64 @@ pub unsafe extern "C" fn FT_Get_Glyph(
 #[no_mangle]
 pub unsafe extern "C" fn FT_Glyph_To_Bitmap(
     the_glyph: *mut *mut FT_GlyphRec,
-    _render_mode: c_uint,
+    render_mode: c_uint,
     origin: *mut FT_Vector,
     destroy: c_int,
 ) -> c_int {
     if the_glyph.is_null() || (*the_glyph).is_null() {
-        return 1;
+        return FT_ERR_INVALID_HANDLE;
     }
     let glyph = *the_glyph;
     if (*glyph).format == FT_GLYPH_FORMAT_BITMAP {
         return 0;
     }
     if (*glyph).format != FT_GLYPH_FORMAT_OUTLINE {
-        return 1;
+        return FT_ERR_INVALID_GLYPH_FORMAT;
     }
+    let og = &*(glyph as *mut FT_OutlineGlyphRec);
 
-    let og = glyph as *mut FT_OutlineGlyphRec;
-    let mut outline = (*og).outline;
-
-    if !origin.is_null() {
-        FT_Outline_Translate(&mut outline, (*origin).x, (*origin).y);
-    }
-
-    let mut cbox = FT_BBox { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
-    FT_Outline_Get_CBox(&mut outline, &mut cbox);
-
-    let n_points = outline.n_points as usize;
-    if n_points == 0 {
-        let bg = Box::new(FT_BitmapGlyphRec {
-            root: FT_GlyphRec {
-                library: (*glyph).library,
-                clazz: ptr::null(),
-                format: FT_GLYPH_FORMAT_BITMAP,
-                advance: (*glyph).advance,
-            },
-            left: 0,
-            top: 0,
-            bitmap: FT_Bitmap {
-                rows: 0,
-                width: 0,
-                pitch: 0,
-                buffer: ptr::null_mut(),
-                num_grays: 256,
-                pixel_mode: FT_PIXEL_MODE_GRAY,
-                palette_mode: 0,
-                palette: ptr::null_mut(),
-            },
-        });
-        if destroy != 0 {
-            FT_Done_Glyph(glyph);
-        }
-        *the_glyph = Box::into_raw(bg) as *mut FT_GlyphRec;
-        return 0;
-    }
-
-    let left = (cbox.xMin >> 6) as i32;
-    let top = ((cbox.yMax + 63) >> 6) as i32;
-    let right = ((cbox.xMax + 63) >> 6) as i32;
-    let bottom = (cbox.yMin >> 6) as i32;
-    let width = (right - left).max(0) as usize;
-    let height = (top - bottom).max(0) as usize;
-    let pitch = ((width + 3) & !3) as usize;
-
-    let total_bytes = pitch * height;
-    let buf_ptr = if total_bytes > 0 {
-        calloc(total_bytes, 1) as *mut u8
+    // Work on a private copy of the points: the origin shift must not mutate the source glyph
+    // (FreeType translates back after rendering; callers often keep `destroy == 0`).
+    let n_points = og.outline.n_points.max(0) as usize;
+    let mut points: Vec<FT_Vector> = if n_points > 0 && !og.outline.points.is_null() {
+        slice::from_raw_parts(og.outline.points, n_points).to_vec()
     } else {
-        ptr::null_mut()
+        Vec::new()
+    };
+    if !origin.is_null() {
+        for p in points.iter_mut() {
+            p.x += (*origin).x;
+            p.y += (*origin).y;
+        }
+    }
+    let layout = BitmapLayout::from_render_mode(render_mode);
+    let base = FT_Outline { points: points.as_mut_ptr(), ..og.outline };
+    let mut dilated = if layout == BitmapLayout::Mono { None } else { quartz_dilated_points(&base) };
+    let (outline, units) = match dilated.as_mut() {
+        Some(p) => (FT_Outline { points: p.as_mut_ptr(), ..base }, DILATED_UNITS_PER_PX),
+        None => (base, 64),
     };
 
-    let mut glyph_outline = GlyphOutline::new();
-    let pts = outline.points;
-    let tags = outline.tags;
-    let contours = outline.contours;
-    let n_contours = outline.n_contours as usize;
-
-    let left_f = left as f32;
-    let top_f = top as f32;
-
-    let mut start_idx = 0usize;
-    for c in 0..n_contours {
-        let end_idx = *contours.add(c) as usize;
-        if end_idx >= n_points || start_idx > end_idx {
-            break;
-        }
-
-        let p0 = pts.add(start_idx);
-        let px0 = ((*p0).x as f32 / 64.0) - left_f;
-        let py0 = top_f - ((*p0).y as f32 / 64.0);
-        glyph_outline.move_to(px0, py0);
-
-        let mut i = start_idx + 1;
-        while i <= end_idx {
-            let p = pts.add(i);
-            let tag = *tags.add(i);
-            let px = ((*p).x as f32 / 64.0) - left_f;
-            let py = top_f - ((*p).y as f32 / 64.0);
-
-            if (tag & 1) == 1 {
-                glyph_outline.line_to(px, py);
-                i += 1;
-            } else if (tag & 3) == 2 {
-                // Cubic off-curve
-                if i + 1 <= end_idx {
-                    let p2 = pts.add(i + 1);
-                    let p3 = if i + 2 <= end_idx { pts.add(i + 2) } else { pts.add(start_idx) };
-                    let c1x = px;
-                    let c1y = py;
-                    let c2x = ((*p2).x as f32 / 64.0) - left_f;
-                    let c2y = top_f - ((*p2).y as f32 / 64.0);
-                    let to_x = ((*p3).x as f32 / 64.0) - left_f;
-                    let to_y = top_f - ((*p3).y as f32 / 64.0);
-                    glyph_outline.cubic_to(c1x, c1y, c2x, c2y, to_x, to_y);
-                    i += 3;
-                } else {
-                    glyph_outline.line_to(px, py);
-                    i += 1;
-                }
-            } else {
-                // Conic quadratic off-curve
-                let to = if i + 1 <= end_idx { pts.add(i + 1) } else { pts.add(start_idx) };
-                let to_x = ((*to).x as f32 / 64.0) - left_f;
-                let to_y = top_f - ((*to).y as f32 / 64.0);
-                glyph_outline.quad_to(px, py, to_x, to_y);
-                i += 2;
-            }
-        }
-        glyph_outline.close();
-        start_idx = end_idx + 1;
+    let (left, top, width, height) = match outline_pixel_box(&outline, units) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let (bw, rows, pitch, pixel_mode, num_grays) = layout.geometry(width, height);
+    let total = if width > 0 && height > 0 { pitch * rows } else { 0 };
+    let buf_ptr = if total > 0 { calloc(total, 1) as *mut u8 } else { ptr::null_mut() };
+    if total > 0 && buf_ptr.is_null() {
+        return 0x40; // FT_Err_Out_Of_Memory
     }
-
-    if width > 0 && height > 0 && !buf_ptr.is_null() {
-        let rasterizer = QuartzRasterizer::new(width, height);
-        let base_bmp = rasterizer.rasterize(&glyph_outline);
-        let profile = get_active_profile();
-        let factor = compute_dilation_factor_with_profile(12.0, profile);
-        let dilated = dilate_mask(&base_bmp.buffer, width, height, factor);
-        for y in 0..height {
-            let src_off = y * width;
-            let dst_off = y * pitch;
-            ptr::copy_nonoverlapping(dilated.as_ptr().add(src_off), buf_ptr.add(dst_off), width);
-        }
+    if total > 0 {
+        let mask = match rasterize_outline(&outline, left, top, width, height, units) {
+            Ok(m) => m,
+            Err(e) => {
+                free(buf_ptr as *mut c_void);
+                return e;
+            }
+        };
+        let dst = slice::from_raw_parts_mut(buf_ptr, total);
+        encode_mask(layout, &mask, width, height, pitch, dst);
     }
 
     let bg = Box::new(FT_BitmapGlyphRec {
@@ -2469,15 +2868,15 @@ pub unsafe extern "C" fn FT_Glyph_To_Bitmap(
             format: FT_GLYPH_FORMAT_BITMAP,
             advance: (*glyph).advance,
         },
-        left,
-        top,
+        left: left as c_int,
+        top: top as c_int,
         bitmap: FT_Bitmap {
-            rows: height as c_uint,
-            width: width as c_uint,
-            pitch: pitch as c_int,
+            rows: rows as c_uint,
+            width: bw as c_uint,
+            pitch: if total > 0 { pitch as c_int } else { 0 },
             buffer: buf_ptr,
-            num_grays: 256,
-            pixel_mode: FT_PIXEL_MODE_GRAY,
+            num_grays,
+            pixel_mode,
             palette_mode: 0,
             palette: ptr::null_mut(),
         },
@@ -2520,15 +2919,55 @@ pub unsafe extern "C" fn FT_Done_Glyph(glyph: *mut FT_GlyphRec) {
     }
 }
 
+/// Duplicate a malloc-backed buffer of `n` elements (FT_Done_Glyph releases them with free()).
+unsafe fn dup_c<T: Copy>(src: *const T, n: usize) -> *mut T {
+    if src.is_null() || n == 0 {
+        return ptr::null_mut();
+    }
+    let dst = calloc(n, std::mem::size_of::<T>()) as *mut T;
+    if !dst.is_null() {
+        ptr::copy_nonoverlapping(src, dst, n);
+    }
+    dst
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn FT_Glyph_Copy(
     source: *mut FT_GlyphRec,
     target: *mut *mut FT_GlyphRec,
 ) -> c_int {
-    if source.is_null() || target.is_null() {
-        return 1;
+    if target.is_null() {
+        return FT_ERR_INVALID_HANDLE;
     }
-    FT_Get_Glyph(source as *mut FT_GlyphSlotRec, target)
+    *target = ptr::null_mut();
+    if source.is_null() {
+        return FT_ERR_INVALID_HANDLE;
+    }
+    if (*source).format == FT_GLYPH_FORMAT_BITMAP {
+        let src = &*(source as *mut FT_BitmapGlyphRec);
+        let len = src.bitmap.rows as usize * src.bitmap.pitch.unsigned_abs() as usize;
+        let mut copy: FT_BitmapGlyphRec = ptr::read(src);
+        copy.bitmap.buffer = dup_c(src.bitmap.buffer as *const u8, len);
+        *target = Box::into_raw(Box::new(copy)) as *mut FT_GlyphRec;
+        return 0;
+    }
+    if (*source).format != FT_GLYPH_FORMAT_OUTLINE {
+        return FT_ERR_INVALID_GLYPH_FORMAT;
+    }
+    let src = &*(source as *mut FT_OutlineGlyphRec);
+    let n_points = src.outline.n_points.max(0) as usize;
+    let n_contours = src.outline.n_contours.max(0) as usize;
+    let copy = FT_OutlineGlyphRec {
+        root: ptr::read(&src.root),
+        outline: FT_Outline {
+            points: dup_c(src.outline.points as *const FT_Vector, n_points),
+            tags: dup_c(src.outline.tags as *const c_char, n_points),
+            contours: dup_c(src.outline.contours as *const c_short, n_contours),
+            ..src.outline
+        },
+    };
+    *target = Box::into_raw(Box::new(copy)) as *mut FT_GlyphRec;
+    0
 }
 
 #[no_mangle]
@@ -2555,21 +2994,39 @@ pub unsafe extern "C" fn FT_Glyph_Transform(
 #[no_mangle]
 pub unsafe extern "C" fn FT_Glyph_Get_CBox(
     glyph: *mut FT_GlyphRec,
-    _bbox_mode: c_uint,
+    bbox_mode: c_uint,
     acbox: *mut FT_BBox,
 ) {
-    if glyph.is_null() || acbox.is_null() {
+    if acbox.is_null() {
         return;
     }
+    *acbox = FT_BBox::default();
+    if glyph.is_null() {
+        return;
+    }
+    let b = &mut *acbox;
     if (*glyph).format == FT_GLYPH_FORMAT_BITMAP {
-        let bg = glyph as *mut FT_BitmapGlyphRec;
-        (*acbox).xMin = ((*bg).left as c_long) << 6;
-        (*acbox).yMax = ((*bg).top as c_long) << 6;
-        (*acbox).xMax = (*acbox).xMin + (((*bg).bitmap.width as c_long) << 6);
-        (*acbox).yMin = (*acbox).yMax - (((*bg).bitmap.rows as c_long) << 6);
+        let bg = &*(glyph as *mut FT_BitmapGlyphRec);
+        b.xMin = (bg.left as c_long) << 6;
+        b.yMax = (bg.top as c_long) << 6;
+        b.xMax = b.xMin + ((bg.bitmap.width as c_long) << 6);
+        b.yMin = b.yMax - ((bg.bitmap.rows as c_long) << 6);
     } else {
         let og = glyph as *mut FT_OutlineGlyphRec;
         FT_Outline_Get_CBox(&mut (*og).outline, acbox);
+    }
+    // FT_GLYPH_BBOX_GRIDFIT = 1, TRUNCATE = 2, PIXELS = 3 (UNSCALED/SUBPIXELS = 0: 26.6 as is).
+    if bbox_mode == 1 || bbox_mode == 3 {
+        b.xMin &= !63;
+        b.yMin &= !63;
+        b.xMax = (b.xMax + 63) & !63;
+        b.yMax = (b.yMax + 63) & !63;
+    }
+    if bbox_mode == 2 || bbox_mode == 3 {
+        b.xMin >>= 6;
+        b.yMin >>= 6;
+        b.xMax >>= 6;
+        b.yMax >>= 6;
     }
 }
 
@@ -2904,12 +3361,34 @@ pub unsafe extern "C" fn FT_Bitmap_Copy(
     FT_Bitmap_Convert(library, source, target, 1)
 }
 
+/// Synthetic bold for a loaded slot (Qt / Cairo when no bold face exists).
 #[no_mangle]
 pub unsafe extern "C" fn FT_GlyphSlot_Embolden(slot: *mut FT_GlyphSlotRec) {
-    if slot.is_null() {
+    if slot.is_null() || (*slot).face.is_null() {
         return;
     }
-    (*slot).advance.x += 1 << 6;
+    let s = &mut *slot;
+    let face = &*s.face;
+    if s.format != FT_GLYPH_FORMAT_OUTLINE {
+        return;
+    }
+    let y_scale = if face.internal.is_null() { 0x10000 } else { (*face.internal).size_obj.metrics.y_scale };
+    // FreeType: strength = units_per_EM scaled to 26.6 pixels / 24.
+    let strength = ft_mul_fix(face.units_per_EM as c_long, y_scale) / 24;
+    if FT_Outline_EmboldenXY(&mut s.outline, strength, strength) != 0 {
+        return;
+    }
+    if s.advance.x != 0 {
+        s.advance.x += strength;
+    }
+    if s.advance.y != 0 {
+        s.advance.y += strength;
+    }
+    s.metrics.width += strength;
+    s.metrics.height += strength;
+    s.metrics.horiAdvance += strength;
+    s.metrics.vertAdvance += strength;
+    s.metrics.horiBearingY += strength;
 }
 
 #[no_mangle]
@@ -2927,60 +3406,295 @@ pub unsafe extern "C" fn FT_GlyphSlot_Oblique(slot: *mut FT_GlyphSlotRec) {
 }
 
 // =========================================================================
-// Multiple Masters & Variable Fonts Stubs
+// Multiple Masters & Variable Fonts (OpenType fvar / gvar / HVAR)
 // =========================================================================
 
-#[no_mangle]
-pub unsafe extern "C" fn FT_Get_MM_Var(
-    _face: *mut FT_FaceRec,
-    amaster: *mut *mut c_void,
-) -> c_int {
-    if !amaster.is_null() {
-        *amaster = ptr::null_mut();
+#[repr(C)]
+pub struct FT_Var_Axis {
+    pub name: *mut c_char,
+    pub minimum: c_long,
+    pub def: c_long,
+    pub maximum: c_long,
+    pub tag: c_ulong,
+    pub strid: c_uint,
+}
+
+#[repr(C)]
+pub struct FT_Var_Named_Style {
+    pub coords: *mut c_long,
+    pub strid: c_uint,
+    pub psid: c_uint,
+}
+
+#[repr(C)]
+pub struct FT_MM_Var {
+    pub num_axis: c_uint,
+    pub num_designs: c_uint,
+    pub num_namedstyles: c_uint,
+    pub axis: *mut FT_Var_Axis,
+    pub namedstyle: *mut FT_Var_Named_Style,
+}
+
+const FT_ERR_INVALID_ARGUMENT: c_int = 6;
+
+fn to_fixed(v: f32) -> c_long {
+    (v as f64 * 65536.0).round() as c_long
+}
+
+fn tag_to_ulong(t: [u8; 4]) -> c_ulong {
+    u32::from_be_bytes(t) as c_ulong
+}
+
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// Current design coordinates of every axis (defaults for axes not explicitly set).
+unsafe fn current_design_coords(ctx: *const FaceContext, axes: &[honey_core::VariationAxis]) -> Vec<f32> {
+    axes.iter()
+        .map(|a| {
+            (*ctx)
+                .var_coords
+                .iter()
+                .find(|(t, _)| *t == a.tag)
+                .map(|&(_, v)| v)
+                .unwrap_or(a.default)
+        })
+        .collect()
+}
+
+/// Static fvar data of a face (axes, named instances), or None for static fonts.
+unsafe fn face_fvar(face: *mut FT_FaceRec) -> Option<(*mut FaceContext, Vec<honey_core::VariationAxis>, Vec<honey_core::NamedInstance>, Vec<Option<String>>)> {
+    if face.is_null() || (*face).internal.is_null() {
+        return None;
     }
-    0x8F
+    let ctx = (*face).internal;
+    let data: &[u8] = slice::from_raw_parts((*ctx).font_data.as_ptr(), (*ctx).font_data.len());
+    let hf = HoneyFace::from_slice(data, (*ctx).actual_face_index).ok()?;
+    let axes = hf.variation_axes();
+    if axes.is_empty() {
+        return None;
+    }
+    let names = axes.iter().map(|a| hf.name_string(a.name_id)).collect();
+    Some((ctx, axes, hf.named_instances(), names))
+}
+
+/// Allocates one malloc block (header, axis flags, axes, styles, coords, names) so both
+/// FT_Done_MM_Var and a plain free() (legacy fontconfig) release it correctly.
+#[no_mangle]
+pub unsafe extern "C" fn FT_Get_MM_Var(face: *mut FT_FaceRec, amaster: *mut *mut FT_MM_Var) -> c_int {
+    if amaster.is_null() {
+        return FT_ERR_INVALID_ARGUMENT;
+    }
+    *amaster = ptr::null_mut();
+    let Some((_, axes, instances, names)) = face_fvar(face) else {
+        return FT_ERR_INVALID_ARGUMENT;
+    };
+    let na = axes.len();
+    let ni = instances.len();
+    let name_bytes: Vec<Vec<u8>> = axes
+        .iter()
+        .zip(&names)
+        .map(|(a, n)| {
+            let mut v = n.clone().map(|s| s.into_bytes()).unwrap_or_else(|| a.tag.to_vec());
+            v.retain(|&c| c != 0);
+            v.push(0);
+            v
+        })
+        .collect();
+
+    let off_flags = align8(std::mem::size_of::<FT_MM_Var>());
+    let off_axes = align8(off_flags + na * 4);
+    let off_styles = align8(off_axes + na * std::mem::size_of::<FT_Var_Axis>());
+    let off_coords = align8(off_styles + ni * std::mem::size_of::<FT_Var_Named_Style>());
+    let off_names = align8(off_coords + ni * na * std::mem::size_of::<c_long>());
+    let total = off_names + name_bytes.iter().map(Vec::len).sum::<usize>();
+
+    let base = calloc(total, 1) as *mut u8;
+    if base.is_null() {
+        return 0x40; // FT_Err_Out_Of_Memory
+    }
+    let mm = base as *mut FT_MM_Var;
+    let flags = base.add(off_flags) as *mut c_uint;
+    let axis_arr = base.add(off_axes) as *mut FT_Var_Axis;
+    let style_arr = base.add(off_styles) as *mut FT_Var_Named_Style;
+    let coords = base.add(off_coords) as *mut c_long;
+    let mut name_ptr = base.add(off_names);
+
+    for (i, a) in axes.iter().enumerate() {
+        ptr::copy_nonoverlapping(name_bytes[i].as_ptr(), name_ptr, name_bytes[i].len());
+        *flags.add(i) = a.flags as c_uint;
+        axis_arr.add(i).write(FT_Var_Axis {
+            name: name_ptr as *mut c_char,
+            minimum: to_fixed(a.min),
+            def: to_fixed(a.default),
+            maximum: to_fixed(a.max),
+            tag: tag_to_ulong(a.tag),
+            strid: a.name_id as c_uint,
+        });
+        name_ptr = name_ptr.add(name_bytes[i].len());
+    }
+    for (i, inst) in instances.iter().enumerate() {
+        let c = coords.add(i * na);
+        for (k, &v) in inst.coords.iter().take(na).enumerate() {
+            *c.add(k) = to_fixed(v);
+        }
+        style_arr.add(i).write(FT_Var_Named_Style {
+            coords: c,
+            strid: inst.subfamily_name_id as c_uint,
+            psid: inst.postscript_name_id.map_or(0xFFFF, |p| p as c_uint),
+        });
+    }
+    mm.write(FT_MM_Var {
+        num_axis: na as c_uint,
+        num_designs: c_uint::MAX, // unused for OpenType variations (FreeType sets ~0)
+        num_namedstyles: ni as c_uint,
+        axis: axis_arr,
+        namedstyle: style_arr,
+    });
+    *amaster = mm;
+    0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn FT_Done_MM_Var(
-    _library: *mut c_void,
-    _master: *mut c_void,
+pub unsafe extern "C" fn FT_Done_MM_Var(_library: *mut c_void, amaster: *mut FT_MM_Var) -> c_int {
+    if !amaster.is_null() {
+        free(amaster as *mut c_void);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn FT_Get_Var_Axis_Flags(
+    master: *mut FT_MM_Var,
+    axis_index: c_uint,
+    flags: *mut c_uint,
 ) -> c_int {
+    if master.is_null() || flags.is_null() || axis_index >= (*master).num_axis {
+        return FT_ERR_INVALID_ARGUMENT;
+    }
+    let off_flags = align8(std::mem::size_of::<FT_MM_Var>());
+    *flags = *((master as *mut u8).add(off_flags) as *const c_uint).add(axis_index as usize);
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn FT_Set_Var_Design_Coordinates(
-    _face: *mut FT_FaceRec,
-    _num_coords: c_uint,
-    _coords: *const c_long,
+    face: *mut FT_FaceRec,
+    num_coords: c_uint,
+    coords: *const c_long,
 ) -> c_int {
+    let Some((ctx, axes, _, _)) = face_fvar(face) else {
+        return FT_ERR_INVALID_ARGUMENT;
+    };
+    if num_coords > 0 && coords.is_null() {
+        return FT_ERR_INVALID_ARGUMENT;
+    }
+    let given = slice::from_raw_parts(coords, (num_coords as usize).min(axes.len()));
+    (*ctx).var_coords = axes
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let v = given.get(i).map_or(a.default, |&f| f as f32 / 65536.0);
+            (a.tag, v.clamp(a.min, a.max))
+        })
+        .collect();
+    (*face).face_index &= 0xFFFF; // no longer a named instance
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn FT_Get_Var_Design_Coordinates(
-    _face: *mut FT_FaceRec,
-    _num_coords: c_uint,
-    _coords: *mut c_long,
+    face: *mut FT_FaceRec,
+    num_coords: c_uint,
+    coords: *mut c_long,
 ) -> c_int {
+    let Some((ctx, axes, _, _)) = face_fvar(face) else {
+        return FT_ERR_INVALID_ARGUMENT;
+    };
+    if coords.is_null() {
+        return if num_coords == 0 { 0 } else { FT_ERR_INVALID_ARGUMENT };
+    }
+    let cur = current_design_coords(ctx, &axes);
+    for i in 0..num_coords as usize {
+        *coords.add(i) = cur.get(i).map_or(0, |&v| to_fixed(v));
+    }
     0
+}
+
+/// Normalized (-1..1) coordinate of a design value, without avar remapping.
+fn normalize(a: &honey_core::VariationAxis, v: f32) -> f32 {
+    if v < a.default && a.default > a.min {
+        (v - a.default) / (a.default - a.min)
+    } else if v > a.default && a.max > a.default {
+        (v - a.default) / (a.max - a.default)
+    } else {
+        0.0
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn FT_Get_Var_Blend_Coordinates(
-    _face: *mut FT_FaceRec,
-    _num_coords: c_uint,
-    _coords: *mut c_short,
+    face: *mut FT_FaceRec,
+    num_coords: c_uint,
+    coords: *mut c_long,
 ) -> c_int {
+    let Some((ctx, axes, _, _)) = face_fvar(face) else {
+        return FT_ERR_INVALID_ARGUMENT;
+    };
+    if coords.is_null() {
+        return if num_coords == 0 { 0 } else { FT_ERR_INVALID_ARGUMENT };
+    }
+    let cur = current_design_coords(ctx, &axes);
+    for i in 0..num_coords as usize {
+        *coords.add(i) = match (axes.get(i), cur.get(i)) {
+            (Some(a), Some(&v)) => to_fixed(normalize(a, v)),
+            _ => 0,
+        };
+    }
     0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn FT_Set_Named_Instance(
-    _face: *mut FT_FaceRec,
-    _instance_index: c_uint,
+pub unsafe extern "C" fn FT_Set_Var_Blend_Coordinates(
+    face: *mut FT_FaceRec,
+    num_coords: c_uint,
+    coords: *const c_long,
 ) -> c_int {
+    let Some((ctx, axes, _, _)) = face_fvar(face) else {
+        return FT_ERR_INVALID_ARGUMENT;
+    };
+    if num_coords > 0 && coords.is_null() {
+        return FT_ERR_INVALID_ARGUMENT;
+    }
+    let given = slice::from_raw_parts(coords, (num_coords as usize).min(axes.len()));
+    (*ctx).var_coords = axes
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let n = given.get(i).map_or(0.0, |&f| (f as f32 / 65536.0).clamp(-1.0, 1.0));
+            let v = if n < 0.0 { a.default + n * (a.default - a.min) } else { a.default + n * (a.max - a.default) };
+            (a.tag, v)
+        })
+        .collect();
+    (*face).face_index &= 0xFFFF;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn FT_Set_Named_Instance(face: *mut FT_FaceRec, instance_index: c_uint) -> c_int {
+    let Some((ctx, axes, instances, _)) = face_fvar(face) else {
+        return FT_ERR_INVALID_ARGUMENT;
+    };
+    if instance_index == 0 {
+        (*ctx).var_coords.clear();
+    } else {
+        let Some(inst) = instances.get(instance_index as usize - 1) else {
+            return FT_ERR_INVALID_ARGUMENT;
+        };
+        (*ctx).var_coords = axes.iter().zip(&inst.coords).map(|(a, &v)| (a.tag, v)).collect();
+    }
+    (*face).face_index = ((*face).face_index & 0xFFFF) | ((instance_index as c_long) << 16);
     0
 }
 
@@ -3227,18 +3941,6 @@ pub unsafe extern "C" fn FT_Get_Track_Kerning(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn FT_Get_Var_Axis_Flags(
-    _master: *mut c_void,
-    _axis_index: c_uint,
-    flags: *mut c_uint,
-) -> c_int {
-    if !flags.is_null() {
-        *flags = 0;
-    }
-    0
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn FT_Get_Default_Named_Instance(
     _face: *mut FT_FaceRec,
     instance_index: *mut c_uint,
@@ -3368,11 +4070,17 @@ mod tests {
             assert_eq!((*slot_a).format, FT_GLYPH_FORMAT_BITMAP);
             assert_eq!((*slot_a).bitmap.pitch % 4, 0); // 4-byte aligned stride
 
-            // Verify metrics synchronization and baseline consistency
-            assert_eq!((*slot_a).metrics.horiBearingX >> 6, (*slot_a).bitmap_left as c_long);
-            assert_eq!((*slot_a).metrics.horiBearingY >> 6, (*slot_a).bitmap_top as c_long);
-            assert_eq!((*slot_a).metrics.width >> 6, (*slot_a).bitmap.width as c_long);
-            assert_eq!((*slot_a).metrics.height >> 6, (*slot_a).bitmap.rows as c_long);
+            // Baseline consistency: the bitmap encloses the metrics box and the Quartz outline
+            // dilation (0.10 px per side) may add at most one pixel on each side.
+            let s = &*slot_a;
+            let (mx0, my1) = (s.metrics.horiBearingX >> 6, s.metrics.horiBearingY >> 6);
+            let (mw, mh) = (s.metrics.width >> 6, s.metrics.height >> 6);
+            let (bx0, by1) = (s.bitmap_left as c_long, s.bitmap_top as c_long);
+            let (bw, bh) = (s.bitmap.width as c_long, s.bitmap.rows as c_long);
+            assert!(bx0 <= mx0 && bx0 >= mx0 - 1, "left {bx0} vs {mx0}");
+            assert!(by1 >= my1 && by1 <= my1 + 1, "top {by1} vs {my1}");
+            assert!(bx0 + bw >= mx0 + mw && bx0 + bw <= mx0 + mw + 1);
+            assert!(by1 - bh <= my1 - mh && by1 - bh >= my1 - mh - 1);
 
             // Test whitespace (empty glyph) handling
             let gid_space = FT_Get_Char_Index(face_inst, ' ' as c_ulong);
@@ -3390,8 +4098,10 @@ mod tests {
                 assert_eq!(FT_Load_Glyph(face_inst, gid_g, FT_LOAD_DEFAULT), 0);
                 let slot_g = (*face_inst).glyph;
                 assert_eq!(FT_Render_Glyph(slot_g, 0), 0);
-                assert_eq!((*slot_g).metrics.horiBearingX >> 6, (*slot_g).bitmap_left as c_long);
-                assert_eq!((*slot_g).metrics.horiBearingY >> 6, (*slot_g).bitmap_top as c_long);
+                // Descender baseline anchoring, allowing the one-pixel dilation margin.
+                let dx = ((*slot_g).metrics.horiBearingX >> 6) - (*slot_g).bitmap_left as c_long;
+                let dy = (*slot_g).bitmap_top as c_long - ((*slot_g).metrics.horiBearingY >> 6);
+                assert!((0..=1).contains(&dx) && (0..=1).contains(&dy), "g anchor {dx},{dy}");
             }
 
             // Test FT_Get_Glyph and FT_Glyph_To_Bitmap
@@ -3518,6 +4228,45 @@ mod tests {
 
             assert_eq!(FT_Done_Face(face), 0);
             assert_eq!(FT_Done_FreeType(lib), 0);
+        }
+    }
+
+    /// Quartz font smoothing calibration: quartzFree doc 12 measured +16.06% ink on Helvetica 'e'
+    /// at 16 px (macOS Sequoia). Nimbus Sans is the metric clone of Helvetica.
+    #[test]
+    fn test_quartz_dilation_matches_macos_measurement() {
+        let path = "/usr/share/fonts/urw-base35/NimbusSans-Regular.otf";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let c_path = CString::new(path).unwrap();
+        let mut lib: *mut c_void = ptr::null_mut();
+        let mut face: *mut FT_FaceRec = ptr::null_mut();
+        unsafe {
+            assert_eq!(FT_Init_FreeType(&mut lib), 0);
+            assert_eq!(FT_New_Face(lib, c_path.as_ptr(), 0, &mut face), 0);
+            assert_eq!(FT_Set_Pixel_Sizes(face, 0, 16), 0);
+            let gid = FT_Get_Char_Index(face, 'e' as c_ulong);
+            assert_eq!(FT_Load_Glyph(face, gid, FT_LOAD_NO_HINTING), 0);
+            let slot = &mut *(*face).glyph;
+            let (l, t, w, h) = outline_pixel_box(&slot.outline, 64).expect("box");
+            let raw: u64 = rasterize_outline(&slot.outline, l, t, w, h, 64)
+                .expect("raw")
+                .iter()
+                .map(|&v| v as u64)
+                .sum();
+            assert_eq!(FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL), 0);
+            let mut smooth: u64 = 0;
+            for y in 0..slot.bitmap.rows as usize {
+                let row = slice::from_raw_parts(
+                    slot.bitmap.buffer.add(y * slot.bitmap.pitch as usize),
+                    slot.bitmap.width as usize,
+                );
+                smooth += row.iter().map(|&v| v as u64).sum::<u64>();
+            }
+            let gain = smooth as f64 / raw as f64 - 1.0;
+            assert!((0.155..=0.167).contains(&gain), "ink gain {:.2}% (macOS: +16.06%)", gain * 100.0);
+            FT_Done_Face(face);
         }
     }
 }

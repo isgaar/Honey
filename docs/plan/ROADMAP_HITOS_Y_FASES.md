@@ -64,3 +64,10 @@ Este documento define la planificacion temporal, los hitos de verificacion y el 
   - Correccion de calculo de altura de linea y metricas verticales en navegadores basados en Gecko (Zen Browser, Firefox).
 - **Criterio de Aceptacion:** Pruebas visuales y de rendimiento en sesiones nativas de GNOME 46+ y KDE Plasma 6+ con seleccion fidedigna de fuentes regulares y cuadros de dialogo sin solapamiento de texto.
 
+- **Avance de validacion KDE Plasma 6 (v0.8.0, en desarrollo):**
+  - Entorno: Fedora 44, KDE Plasma 6.8.4 Wayland, Qt 6.11.3, VirtualBox aislado ([scripts/vm-kde-testbed.sh](../../scripts/vm-kde-testbed.sh)), Honey instalado como `libfreetype.so.6` de todo el sistema.
+  - Superado: sesion completa (KWin, plasmashell, Dolphin, Kate, Konsole, Firefox) sin caidas; `fc-query` identico a FreeType para fuentes estaticas y variables; 0 pixeles con croma superior a 2 niveles en 85 084 pixeles de texto compuesto por KWin.
+  - Superado: paridad diferencial [examples/test_differential_parity.c](../../examples/test_differential_parity.c) con 6131/6131 comprobaciones contra FreeType 2.14.3.
+  - Superado: dilatacion geometrica de Quartz calibrada a +16.12% de energia de tinta (macOS: +16.06%) e Inter Variable instalada desde `kfontinst` como fuente del sistema.
+  - Evidencias: [captura_kde_plasma_especimen_qt.png](../issues/captura_kde_plasma_especimen_qt.png), [captura_kde_plasma_aplicaciones.png](../issues/captura_kde_plasma_aplicaciones.png), [captura_kde_firefox.png](../issues/captura_kde_firefox.png), [captura_kde_inter_ajustes_fuentes.png](../issues/captura_kde_inter_ajustes_fuentes.png), [captura_inter_especimen_comparativa.png](../issues/captura_inter_especimen_comparativa.png), [captura_inter_zoom_11pt_comparativa.png](../issues/captura_inter_zoom_11pt_comparativa.png).
+  - Pendiente: el perfil `kde` aun usa la misma curva de dilatacion que `standard`; falta medir QtQuick con `Text.QtRendering` (distance fields) y escalado fraccionario de KWin (125%/150%).

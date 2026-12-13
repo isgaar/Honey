@@ -1,7 +1,0 @@
-{
-    global:
-        FT_*;
-        honey_*;
-    local:
-        *;
-};
