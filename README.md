@@ -47,8 +47,9 @@ Sustituir de raiz el paradigma tradicional de renderizado (FreeType y ClearType)
   - `examples/test_comprehensive_abi.c`: humo de la C ABI (16 verificaciones).
   - `examples/test_differential_parity.c`: arnes diferencial que carga FreeType real y Honey en el mismo proceso y compara metricas, cajas, bitmaps (gris, mono, LCD), desplazamiento subpixel, emboldening, `FT_Outline_Get_Bitmap`, `FT_Glyph_*` y fuentes variables.
   - `examples/qt_specimen.cpp`: especimen tipografico Qt6 que atraviesa `QFontEngineFT` real. La variable `HONEY_SPECIMEN_FAMILY` cambia la familia (por defecto Noto Sans).
+  - `examples/pango_specimen.c`: la misma pagina a traves de Pango y Cairo (`cairo-ft`), la ruta de GTK 4, libadwaita y GNOME Shell. Acepta `HONEY_SPECIMEN_FAMILY`.
   - `examples/quartz_ink_probe.c`: matriz de pixeles de un glifo en la notacion de quartzFree y energia de tinta, para calibrar la dilatacion de Quartz.
-- `scripts/vm-kde-testbed.sh`: banco de pruebas aislado en VirtualBox (Fedora + KDE Plasma 6 Wayland) para validar sin tocar el sistema anfitrion.
+- `scripts/vm-testbed.sh`: banco de pruebas aislado en VirtualBox (Fedora con KDE Plasma 6 o GNOME, Wayland) para validar sin tocar el sistema anfitrion. `HONEY_VM_DESKTOP=gnome` selecciona la VM de GNOME.
 
 ---
 
@@ -77,17 +78,19 @@ gcc -O2 -I/usr/include/freetype2 examples/test_differential_parity.c -o /tmp/tes
 
 ---
 
-### Validacion Aislada en KDE Plasma (VirtualBox)
+### Validacion Aislada en KDE Plasma y GNOME (VirtualBox)
 
-Las pruebas de integracion (reemplazo de `libfreetype.so.6` a nivel de sistema, `fc-cache`, sesion Plasma completa) se ejecutan en una maquina virtual desechable, nunca en el anfitrion:
+Las pruebas de integracion (reemplazo de `libfreetype.so.6` a nivel de sistema, `fc-cache`, sesion de escritorio completa) se ejecutan en maquinas virtuales desechables, nunca en el anfitrion. `HONEY_VM_DESKTOP` elige el escritorio (`kde` por defecto, VM `honey-kde` en el puerto 2522; `gnome`, VM `honey-gnome` en el puerto 2523):
 
 ```bash
-scripts/vm-kde-testbed.sh create      # Fedora Cloud + VirtualBox, SSH solo en 127.0.0.1
-scripts/vm-kde-testbed.sh provision   # Plasma 6 Wayland, fuentes Noto VF, Rust, Qt6
-scripts/vm-kde-testbed.sh test        # build, tests, suite ABI y paridad diferencial
-scripts/vm-kde-testbed.sh specimen    # especimen Qt con FreeType y con Honey
-scripts/vm-kde-testbed.sh install     # honey install-system dentro de la VM y reinicio
-scripts/vm-kde-testbed.sh shot plasma # captura del framebuffer compuesto por KWin
+scripts/vm-testbed.sh create      # Fedora Cloud + VirtualBox, SSH solo en 127.0.0.1
+scripts/vm-testbed.sh provision   # escritorio Wayland, fuentes Noto VF e Inter, Rust, Qt6, GTK4
+scripts/vm-testbed.sh test        # build, tests, suite ABI y paridad diferencial
+scripts/vm-testbed.sh symbols     # simbolos FT_ importados por el sistema frente a los exportados
+scripts/vm-testbed.sh specimen    # especimenes Qt y Pango/Cairo con FreeType y con Honey
+scripts/vm-testbed.sh install     # honey install-system dentro de la VM y reinicio
+scripts/vm-testbed.sh shot inicio # captura del framebuffer compuesto (KWin o Mutter)
+HONEY_VM_DESKTOP=gnome scripts/vm-testbed.sh test   # misma bateria en la VM de GNOME
 ```
 
 ---

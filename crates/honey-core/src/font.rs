@@ -128,6 +128,11 @@ impl<'a> HoneyFace<'a> {
         self.face.glyph_hor_advance(GlyphId(glyph_id as u16))
     }
 
+    /// Vertical advance height (vmtx/VVAR) in font design units, when the font has vertical metrics.
+    pub fn glyph_ver_advance(&self, glyph_id: u32) -> Option<u16> {
+        self.face.glyph_ver_advance(GlyphId(glyph_id as u16))
+    }
+
     /// Units per EM (typically 1000 or 2048).
     pub fn units_per_em(&self) -> u16 {
         self.face.units_per_em()

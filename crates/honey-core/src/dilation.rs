@@ -7,8 +7,9 @@
 pub enum DesktopProfile {
     #[default]
     Standard,
-    /// GNOME Mutter profile: applies 1.15x dilation boost at reading sizes (9-16pt)
-    /// to compensate for bilinear downscaling during fractional scaling (supersampling 2x).
+    /// GNOME (Mutter, GTK 4, GNOME Shell). The geometric Quartz dilation is the same as on every
+    /// other desktop; the legacy coverage kernel (`compute_dilation_factor_with_profile`) still
+    /// boosts reading sizes 1.15x for `honey-bench` comparisons.
     Gnome,
     /// KDE Plasma profile: 1:1 unwarped vector curves for QtQuick SDF distance fields.
     Kde,
@@ -24,12 +25,13 @@ pub enum DesktopProfile {
 pub const QUARTZ_FONT_DILATION_PX: f32 = 0.105;
 
 /// Outline dilation (device pixels per side) for the active desktop profile.
-pub fn font_dilation_px(profile: DesktopProfile) -> f32 {
-    match profile {
-        // Mutter downsamples 2x supersampled surfaces bilinearly; compensate the lost edge energy.
-        DesktopProfile::Gnome => QUARTZ_FONT_DILATION_PX * 1.15,
-        _ => QUARTZ_FONT_DILATION_PX,
-    }
+///
+/// Every profile uses the macOS calibration. GNOME used to get a 1.15x boost to compensate Mutter's
+/// bilinear downsampling of 2x supersampled surfaces, but GNOME 47+ renders GTK 4 and Shell text
+/// directly at the (fractional) monitor scale, and at 100% nothing is resampled: the boost only
+/// moved GNOME away from macOS (+18.55% ink instead of +16.06%).
+pub fn font_dilation_px(_profile: DesktopProfile) -> f32 {
+    QUARTZ_FONT_DILATION_PX
 }
 
 /// Compute optical dilation factor based on typographic font size (pt).

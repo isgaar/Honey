@@ -87,7 +87,7 @@ honey profile set kde
 ```
 
 ### 4.1 Perfil GNOME (`honey profile set gnome`)
-1. **Compensacion Optica de Supersampling:** Incremento de la dilatacion optica en un factor de $1.15\times$ en tamanos de lectura (10 a 14 pt) para compensar el filtrado bilineal de Mutter.
+1. **Dilatacion Calibrada sin Refuerzo:** Misma dilatacion geometrica que el resto de perfiles (+16.12% de tinta frente al +16.06% de macOS). El antiguo refuerzo de $1.15\times$ para compensar el filtrado bilineal de Mutter se retiro en v0.8.0: GNOME 47+ renderiza el texto a escala nativa y el refuerzo producia +18.55%.
 2. **Alineacion de Stride de 4 Bytes:** Garantia estricta de `pitch = (width + 3) & !3` en [FT_Render_Glyph](../../crates/honey-shim/src/lib.rs#L964-L1010) para Cairo y GSK.
 3. **Optimizacion para Adwaita Sans y Cantarell:** Desactivacion de autohinting destructivo (`hintstyle = hintnone`) y escala de grises de 8 bits sin franjas cromaticas.
 

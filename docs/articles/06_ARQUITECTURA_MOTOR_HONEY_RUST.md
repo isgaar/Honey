@@ -65,7 +65,7 @@ pub fn blend_linear(text_srgb: u8, bg_srgb: u8, alpha_u8: u8) -> u8 {
 La ruta de produccion del shim reproduce `CGContextSetFontDilation`: antes de rasterizar, [quartz_dilated_points](../../crates/honey-shim/src/lib.rs#L73) desplaza cada borde del contorno hacia fuera una distancia constante en pixeles de dispositivo, [QUARTZ_FONT_DILATION_PX](../../crates/honey-core/src/dilation.rs#L24) $= 0.105$ px, mediante [offset_outline](../../crates/honey-shim/src/lib.rs#L2520) en coma flotante con uniones a inglete. El contorno dilatado se representa en unidades de 1/4096 px para que la distancia no se cuantice a 1/64 px en los bordes alineados a los ejes. Avances, metricas y dimensiones del glifo logico no cambian.
 - Calibracion: con el mismo motor con y sin dilatacion, la 'e' de 16 px gana +16.12% de energia de tinta (macOS Sequoia, Helvetica 16 pt: +16.06%).
 - A diferencia de una ganancia sobre la cobertura, los pixeles de borde parciales se oscurecen en proporcion a la longitud del borde que atraviesan, no aparece halo claro y los contraformas pequenas no se cierran.
-- El perfil `gnome` multiplica la distancia por $1.15$ ([font_dilation_px](../../crates/honey-core/src/dilation.rs#L27)).
+- Todos los perfiles, `gnome` incluido, usan la misma distancia ([font_dilation_px](../../crates/honey-core/src/dilation.rs#L33)); el refuerzo de $1.15$ de GNOME se retiro en v0.8.0 porque GNOME 47+ ya no reescala el texto.
 
 La funcion heredada [dilate_mask](../../crates/honey-core/src/dilation.rs#L73-L147) (kernel de 8 vecinos sobre la cobertura) se conserva solo para `honey-bench` y la exportacion `honey_dilate_mask`.
 

@@ -1,0 +1,14 @@
+Honey
+Copyright (c) Ismael (isgaar). Distributed under the MIT License (see LICENSE).
+
+Portions of this software are copyright (c) 2026 The FreeType Project
+(https://freetype.org). All rights reserved.
+
+Honey is a drop-in replacement for libfreetype.so.6 and reproduces the observable
+behaviour of FreeType 2. Several routines of crates/honey-shim follow the algorithms
+and validation rules of FreeType 2.14, used under the FreeType License (FTL):
+
+- FT_Bitmap_Embolden and FT_Bitmap_Convert (src/base/ftbitmap.c)
+- FT_Stroker joins and borders (src/base/ftstroke.c)
+- FT_Request_Size metrics (src/base/ftobjs.c)
+- COLR / CPAL color glyph API (src/sfnt/ttcolr.c, src/sfnt/ttcpal.c)

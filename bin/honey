@@ -101,6 +101,21 @@ Tambien sincroniza, con respaldo, estas capas cuando existen:
 EOF
 }
 
+# Reemplaza un archivo de forma atomica: copia a un temporal en el mismo
+# directorio y lo renombra encima del destino. Los procesos que ya tienen la
+# biblioteca mapeada conservan el inodo anterior; sobrescribir en sitio con
+# cp cambiaria el codigo bajo sus pies y provocaria SIGSEGV/SIGBUS.
+atomic_install() {
+    local src="$1" dest="$2" mode="${3:-755}"
+    local tmp
+    tmp="$(mktemp "$(dirname "$dest")/.$(basename "$dest").XXXXXX")" || return 1
+    if ! install -m "$mode" "$src" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest"
+}
+
 command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
@@ -1120,8 +1135,7 @@ install_system() {
         local honey_target="/usr/lib/honey/libfreetype.so.6"
 
         mkdir -p "/usr/lib/honey"
-        cp -f "$shim_src" "$honey_target"
-        chmod 755 "$honey_target"
+        atomic_install "$shim_src" "$honey_target" 755 || die "No se pudo instalar $honey_target"
 
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -F "$honey_target" 2>/dev/null || true
@@ -1141,9 +1155,9 @@ install_system() {
         [[ -d "/usr/local/lib64" ]] && dest_dir="/usr/local/lib64"
         mkdir -p "$dest_dir"
 
-        cp -f "$shim_src" "$dest_dir/libhoney_shim.so"
-        ln -sf libhoney_shim.so "$dest_dir/libfreetype.so.6"
-        chmod 755 "$dest_dir/libhoney_shim.so"
+        atomic_install "$shim_src" "$dest_dir/libhoney_shim.so" 755 || die "No se pudo instalar $dest_dir/libhoney_shim.so"
+        ln -sfn libhoney_shim.so "$dest_dir/.libfreetype.so.6.tmp"
+        mv -Tf "$dest_dir/.libfreetype.so.6.tmp" "$dest_dir/libfreetype.so.6"
 
         # Compatibilidad con SELinux en Fedora/RHEL/CentOS
         if command -v restorecon >/dev/null 2>&1; then
