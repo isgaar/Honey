@@ -39,6 +39,7 @@ sudo ./bin/honey install-system
 4. **Seguridad SELinux automatica:** Si el sistema ejecuta SELinux (Fedora/RHEL), invoca automaticamente `restorecon -F` y `chcon -t lib_t` para evitar bloqueos en GDM o SDDM.
 5. **Prueba de seguridad en vivo:** Ejecuta inmediatamente una prueba de enlace y renderizado con `fc-match` y `fc-list`. Si detecta cualquier anomalia, revierte de inmediato los cambios protegiendo el entorno grafico.
 6. Actualiza la cache de bibliotecas del kernel ejecutando `ldconfig`.
+7. **Texto de Qt Quick en escala de grises:** escribe `/etc/environment.d/90-honey-grayscale.conf` para las sesiones y `/etc/sddm.conf.d/zz-honey-grayscale.conf` para el greeter de SDDM, con `QML_DISABLE_DISTANCEFIELD=1` y `QSG_DISTANCEFIELD_ANTIALIASING=gray`. Sin ellas, Qt Quick (plasmashell, SDDM, la pantalla de bloqueo) dibuja el texto con campos de distancia propios y shader subpixel RGB, sin pasar por el rasterizador de Honey. `GreeterEnvironment` es una sola clave: se conserva el valor efectivo de la distribucion y se le anaden las variables de Honey. `restore-system` retira ambos archivos. Los cambios surten efecto al iniciar una sesion nueva o reiniciar `sddm`.
 
 ### Metodo 2: Modo Aislado por Aplicacion (`LD_PRELOAD`)
 Permite probar Honey en aplicaciones individuales sin alterar las bibliotecas del sistema:

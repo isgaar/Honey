@@ -32,6 +32,14 @@ HONEY_ENVIRONMENT_TARGET="$ENVIRONMENT_DIR/90-honey.conf"
 HONEY_PLASMA_ENV_TARGET="$PLASMA_ENV_DIR/90-honey.sh"
 HONEY_ACTIVE_VALUE="1"
 HONEY_HINTSTYLE="hintnone"
+# Qt Quick dibuja por defecto el texto con campos de distancia calculados por
+# el propio Qt a partir del contorno y, si la pantalla anuncia subpixeles RGB,
+# los compone con el shader subpixel: bordes de color que no pasan por el
+# rasterizador. QML_DISABLE_DISTANCEFIELD obliga a pedir los glifos al motor de
+# fuentes (Honey: escala de grises y dilatacion de Quartz) y
+# QSG_DISTANCEFIELD_ANTIALIASING=gray cubre los elementos que aun asi usen
+# campos de distancia.
+HONEY_QT_QUICK_ENV=(QML_DISABLE_DISTANCEFIELD=1 QSG_DISTANCEFIELD_ANTIALIASING=gray)
 HONEY_FREETYPE_PROPERTIES="truetype:interpreter-version=40 cff:no-stem-darkening=0 cff:darkening-parameters=500,300,1000,200,1667,100,2333,0 autofitter:no-stem-darkening=0 autofitter:darkening-parameters=500,300,1000,200,1667,100,2333,0 type1:no-stem-darkening=0 t1mode:no-stem-darkening=0"
 GTK3_SETTINGS="$CONFIG_HOME/gtk-3.0/settings.ini"
 GTK4_SETTINGS="$CONFIG_HOME/gtk-4.0/settings.ini"
@@ -207,6 +215,7 @@ write_session_environment() {
 HONEY_ACTIVE=$HONEY_ACTIVE_VALUE
 HONEY_FONTCONFIG=$PROFILE_TARGET
 FREETYPE_PROPERTIES=$HONEY_FREETYPE_PROPERTIES
+$(printf '%s\n' "${HONEY_QT_QUICK_ENV[@]}")
 EOF
 
     cat > "$HONEY_PLASMA_ENV_TARGET" <<EOF
@@ -215,13 +224,14 @@ EOF
 export HONEY_ACTIVE="$HONEY_ACTIVE_VALUE"
 export HONEY_FONTCONFIG="$PROFILE_TARGET"
 export FREETYPE_PROPERTIES="$HONEY_FREETYPE_PROPERTIES"
+$(printf 'export %s\n' "${HONEY_QT_QUICK_ENV[@]}")
 
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user import-environment HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES >/dev/null 2>&1 || true
+    systemctl --user import-environment HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING >/dev/null 2>&1 || true
 fi
 
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    dbus-update-activation-environment --systemd HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES >/dev/null 2>&1 || true
+    dbus-update-activation-environment --systemd HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING >/dev/null 2>&1 || true
 fi
 EOF
 
@@ -232,27 +242,28 @@ apply_running_session_environment() {
     export HONEY_ACTIVE="$HONEY_ACTIVE_VALUE"
     export HONEY_FONTCONFIG="$PROFILE_TARGET"
     export FREETYPE_PROPERTIES="$HONEY_FREETYPE_PROPERTIES"
+    export "${HONEY_QT_QUICK_ENV[@]}"
 
     if command_exists systemctl; then
-        systemctl --user import-environment HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES >/dev/null 2>&1 || \
+        systemctl --user import-environment HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING >/dev/null 2>&1 || \
             warn "No pude importar el entorno Honey a systemd user en esta sesion"
     fi
 
     if command_exists dbus-update-activation-environment; then
-        dbus-update-activation-environment --systemd HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES >/dev/null 2>&1 || \
+        dbus-update-activation-environment --systemd HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING >/dev/null 2>&1 || \
             warn "No pude importar el entorno Honey a DBus en esta sesion"
     fi
 }
 
 reset_running_session_environment() {
-    unset HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES
+    unset HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING
 
     if command_exists systemctl; then
-        systemctl --user unset-environment HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES >/dev/null 2>&1 || true
+        systemctl --user unset-environment HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING >/dev/null 2>&1 || true
     fi
 
     if command_exists dbus-update-activation-environment; then
-        dbus-update-activation-environment --systemd HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES >/dev/null 2>&1 || true
+        dbus-update-activation-environment --systemd HONEY_ACTIVE HONEY_FONTCONFIG FREETYPE_PROPERTIES QML_DISABLE_DISTANCEFIELD QSG_DISTANCEFIELD_ANTIALIASING >/dev/null 2>&1 || true
     fi
 }
 
@@ -1086,6 +1097,67 @@ launch_codium() {
     "$bin" "${HONEY_ELECTRON_FLAGS[@]}" "$@"
 }
 
+# Politica de escala de grises para Qt Quick a nivel de sistema (ver
+# HONEY_QT_QUICK_ENV). Las sesiones la reciben por environment.d de systemd y el
+# greeter de SDDM por GreeterEnvironment, que es una sola clave: se conserva el
+# valor efectivo de la distribucion (Fedora define QT_WAYLAND_SHELL_INTEGRATION)
+# y se le anaden las variables de Honey.
+SYSTEM_ENVIRONMENT_TARGET="/etc/environment.d/90-honey-grayscale.conf"
+SDDM_GRAYSCALE_TARGET="/etc/sddm.conf.d/zz-honey-grayscale.conf"
+
+sddm_effective_greeter_environment() {
+    local files=() f
+    for f in /usr/lib/sddm/sddm.conf.d/*.conf /etc/sddm.conf.d/*.conf /etc/sddm.conf; do
+        [[ -f "$f" && "$f" != "$SDDM_GRAYSCALE_TARGET" ]] && files+=("$f")
+    done
+    ((${#files[@]})) || return 0
+    awk '
+        /^[[:space:]]*\[/ { general = ($0 ~ /^[[:space:]]*\[General\][[:space:]]*$/) }
+        general && /^[[:space:]]*GreeterEnvironment[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, ""); value = $0
+        }
+        END { print value }
+    ' "${files[@]}"
+}
+
+install_grayscale_policy() {
+    mkdir -p "$(dirname "$SYSTEM_ENVIRONMENT_TARGET")"
+    {
+        printf '# %s: texto de Qt Quick en escala de grises (sin subpixel RGB)\n' "$MARKER"
+        printf '%s\n' "${HONEY_QT_QUICK_ENV[@]}"
+    } > "$SYSTEM_ENVIRONMENT_TARGET"
+    chmod 644 "$SYSTEM_ENVIRONMENT_TARGET"
+    ok "Politica de escala de grises para sesiones en $SYSTEM_ENVIRONMENT_TARGET"
+
+    if [[ -d /etc/sddm.conf.d || -d /usr/lib/sddm/sddm.conf.d ]] || command_exists sddm; then
+        local current merged var name
+        current="$(sddm_effective_greeter_environment)"
+        merged="$current"
+        for var in "${HONEY_QT_QUICK_ENV[@]}"; do
+            name="${var%%=*}"
+            [[ ",$merged" == *",$name="* ]] && continue
+            merged="${merged:+$merged,}$var"
+        done
+        mkdir -p "$(dirname "$SDDM_GRAYSCALE_TARGET")"
+        printf '# %s\n[General]\nGreeterEnvironment=%s\n' "$MARKER" "$merged" > "$SDDM_GRAYSCALE_TARGET"
+        chmod 644 "$SDDM_GRAYSCALE_TARGET"
+        if [[ -f /etc/sddm.conf ]] && grep -Eq '^[[:space:]]*GreeterEnvironment[[:space:]]*=' /etc/sddm.conf; then
+            warn "/etc/sddm.conf define GreeterEnvironment y prevalece sobre $SDDM_GRAYSCALE_TARGET; anade alli: ${HONEY_QT_QUICK_ENV[*]}"
+        fi
+        ok "Greeter de SDDM en escala de grises: GreeterEnvironment=$merged (efectivo tras reiniciar sddm)"
+    fi
+}
+
+remove_grayscale_policy() {
+    local f
+    for f in "$SYSTEM_ENVIRONMENT_TARGET" "$SDDM_GRAYSCALE_TARGET"; do
+        if [[ -f "$f" ]] && grep -q "$MARKER" "$f"; then
+            rm -f "$f"
+            ok "Retirado $f"
+        fi
+    done
+}
+
 install_system() {
     [[ $EUID -eq 0 ]] || die "El comando 'install-system' requiere privilegios de superusuario (ejecute con sudo)."
 
@@ -1204,6 +1276,8 @@ install_system() {
         fi
         ok "Honey Rust Core instalado a nivel de sistema en $dest_dir/libfreetype.so.6"
     fi
+
+    install_grayscale_policy
 }
 
 status_system() {
@@ -1220,6 +1294,11 @@ status_system() {
         printf '  dpkg-divert activo: %s\n' "$deb_divert"
         active=true
     fi
+
+    local f
+    for f in "$SYSTEM_ENVIRONMENT_TARGET" "$SDDM_GRAYSCALE_TARGET"; do
+        [[ -f "$f" ]] && printf '  escala de grises Qt Quick: %s\n' "$f"
+    done
 
     printf '\nResolucion dinamica de ejecutables del sistema:\n'
     for b in /usr/bin/fc-match /usr/bin/alacritty /usr/bin/codium /usr/bin/code; do
@@ -1261,6 +1340,7 @@ restore_system() {
     fi
 
     ldconfig
+    remove_grayscale_policy
     ok "Sistema restaurado al motor FreeType original de fabrica."
 }
 
@@ -1276,7 +1356,7 @@ set_desktop_profile() {
                 gsettings set org.gnome.desktop.interface font-rgba-order 'none' 2>/dev/null || true
             fi
             export HONEY_PROFILE="gnome"
-            ok "Perfil GNOME activado: dilatacion Mutter 1.15x, hintstyle=none, escala de grises de 8 bits"
+            ok "Perfil GNOME activado: dilatacion de Quartz calibrada, hintstyle=none, escala de grises de 8 bits"
             ;;
         kde|KDE)
             mkdir -p "$STATE_DIR"
