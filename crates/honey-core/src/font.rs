@@ -118,6 +118,31 @@ impl<'a> HoneyFace<'a> {
         self.face.glyph_index(c).map(|id| id.0 as u32)
     }
 
+    /// Every (code point, glyph) pair reachable through `glyph_index`, sorted by code point.
+    ///
+    /// Candidates come from the code points declared by the Unicode `cmap` subtables and are
+    /// resolved with `glyph_index` itself, so the result is exactly what probing every code point
+    /// one by one would give (`FT_Get_Next_Char`), at a fraction of the cost.
+    pub fn char_map(&self) -> Vec<(u32, u32)> {
+        let mut codes = Vec::new();
+        if let Some(cmap) = self.face.tables().cmap {
+            for st in cmap.subtables {
+                if st.is_unicode() {
+                    st.codepoints(|c| codes.push(c));
+                }
+            }
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        codes
+            .into_iter()
+            .filter_map(|c| {
+                let gid = self.glyph_index(char::from_u32(c)?)?;
+                (gid > 0).then_some((c, gid))
+            })
+            .collect()
+    }
+
     /// Number of glyphs in the font.
     pub fn number_of_glyphs(&self) -> u16 {
         self.face.number_of_glyphs()

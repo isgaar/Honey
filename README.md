@@ -49,6 +49,7 @@ Sustituir de raiz el paradigma tradicional de renderizado (FreeType y ClearType)
   - `examples/qt_specimen.cpp`: especimen tipografico Qt6 que atraviesa `QFontEngineFT` real. La variable `HONEY_SPECIMEN_FAMILY` cambia la familia (por defecto Noto Sans).
   - `examples/pango_specimen.c`: la misma pagina a traves de Pango y Cairo (`cairo-ft`), la ruta de GTK 4, libadwaita y GNOME Shell. Acepta `HONEY_SPECIMEN_FAMILY`.
   - `examples/quartz_ink_probe.c`: matriz de pixeles de un glifo en la notacion de quartzFree y energia de tinta, para calibrar la dilatacion de Quartz.
+  - `examples/bench_latency.c`: latencia por llamada (abrir cara, indice, avance, kerning, carga y renderizado) de FreeType y Honey en el mismo proceso, con la razon entre ambos.
 - `scripts/vm-testbed.sh`: banco de pruebas aislado en VirtualBox (Fedora con KDE Plasma 6 o GNOME, Wayland) para validar sin tocar el sistema anfitrion. `HONEY_VM_DESKTOP=gnome` selecciona la VM de GNOME.
 
 ---

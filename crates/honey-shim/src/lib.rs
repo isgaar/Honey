@@ -7,6 +7,7 @@
 #![allow(non_camel_case_types)]
 
 mod colr;
+mod kern;
 
 use honey_core::{
     font_dilation_px, DesktopProfile, GlyphOutline, HoneyFace, OutlineBuilder, QuartzRasterizer,
@@ -46,21 +47,35 @@ extern "C" {
     fn free(ptr: *mut c_void);
 }
 
-/// Parse the face backing `ctx` with its active variation coordinates applied.
+/// Parsed face backing `ctx`, with its active variation coordinates applied.
+///
+/// The parse is cached in the context and only redone when the variation coordinates change:
+/// re-parsing the table directory on every call cost ~500 ns, which made cmap lookups, advances
+/// and kerning 30-80x slower than FreeType on the shaping hot path.
 ///
 /// # Safety
-/// `ctx` must be a live `FaceContext` owned by an open `FT_Face`; the returned face borrows its
-/// font bytes and must not outlive `FT_Done_Face`.
-unsafe fn ctx_face<'a>(ctx: *const FaceContext) -> Option<HoneyFace<'a>> {
+/// `ctx` must be a live `FaceContext` owned by an open `FT_Face`. The returned face borrows the
+/// font bytes owned by the context, whose heap buffer never moves or changes while the face is
+/// open; it must not be used after `FT_Done_Face` or across a change of variation coordinates.
+unsafe fn ctx_face<'a>(ctx: *const FaceContext) -> Option<&'a HoneyFace<'static>> {
     if ctx.is_null() {
         return None;
     }
-    let data: &'a [u8] = slice::from_raw_parts((*ctx).font_data.as_ptr(), (*ctx).font_data.len());
-    let mut hf = HoneyFace::from_slice(data, (*ctx).actual_face_index).ok()?;
-    for &(tag, value) in &(*ctx).var_coords {
-        hf.set_variation(tag, value);
+    let ctx = ctx as *mut FaceContext;
+    let stale = match &(*ctx).parsed {
+        Some((_, coords)) => *coords != (*ctx).var_coords,
+        None => true,
+    };
+    if stale {
+        let bytes: &[u8] = &(&(*ctx).font_data)[..];
+        let data: &'static [u8] = slice::from_raw_parts(bytes.as_ptr(), bytes.len());
+        let mut hf = HoneyFace::from_slice(data, (*ctx).actual_face_index).ok()?;
+        for &(tag, value) in &(*ctx).var_coords {
+            hf.set_variation(tag, value);
+        }
+        (*ctx).parsed = Some((hf, (*ctx).var_coords.clone()));
     }
-    Some(hf)
+    (*ctx).parsed.as_ref().map(|(hf, _)| hf)
 }
 
 /// Copy of `outline` dilated outwards by the Quartz font smoothing distance (device space).
@@ -691,11 +706,76 @@ fn parse_maxp_table(data: &[u8]) -> Option<TT_MaxProfile> {
     })
 }
 
+extern "C" {
+    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+}
+const PROT_READ: c_int = 1;
+const MAP_PRIVATE: c_int = 2;
+
+/// Font bytes backing a face. Opening a file maps it read-only instead of copying it, and
+/// `FT_New_Memory_Face` borrows the client buffer, which FreeType requires to stay alive until
+/// `FT_Done_Face`: copying a 4 MB color emoji font on every open made `FT_New_Face` 24x slower
+/// than FreeType. The bytes never move or change while the face is open.
+pub enum FontData {
+    Owned(Vec<u8>),
+    Mapped { ptr: *mut c_void, len: usize },
+    Borrowed { ptr: *const u8, len: usize },
+}
+
+impl FontData {
+    /// Maps `path` read-only (MAP_PRIVATE), like FreeType's Unix stream implementation.
+    fn map_file(path: &str) -> std::io::Result<FontData> {
+        use std::os::unix::io::AsRawFd;
+        let file = fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len == 0 {
+            return Ok(FontData::Owned(Vec::new()));
+        }
+        // SAFETY: valid fd and length; the mapping outlives the descriptor by POSIX semantics.
+        let ptr = unsafe { mmap(ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr as isize == -1 {
+            return fs::read(path).map(FontData::Owned);
+        }
+        Ok(FontData::Mapped { ptr, len })
+    }
+}
+
+impl std::ops::Deref for FontData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            FontData::Owned(v) => v,
+            // SAFETY: the mapping / client buffer is valid for `len` bytes while `self` lives.
+            FontData::Mapped { ptr, len } => unsafe { slice::from_raw_parts(*ptr as *const u8, *len) },
+            FontData::Borrowed { ptr, len } => unsafe { slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+}
+
+impl Drop for FontData {
+    fn drop(&mut self) {
+        if let FontData::Mapped { ptr, len } = *self {
+            // SAFETY: `ptr`/`len` come from a successful mmap that is unmapped exactly once.
+            unsafe {
+                munmap(ptr, len);
+            }
+        }
+    }
+}
+
 /// Internal state holding font bytes, metrics, and rasterization properties.
 pub struct FaceContext {
+    /// Cached parse of `font_data` and the variation coordinates it was built with (`ctx_face`).
+    /// Declared first so it is dropped before the bytes it borrows.
+    pub parsed: Option<(HoneyFace<'static>, Vec<([u8; 4], f32)>)>,
     /// `COLR` / `CPAL` state (palettes and the v1 paint graph), see `colr.rs`.
     pub color: colr::ColorData,
-    pub font_data: Vec<u8>,
+    /// Sorted (code point, glyph) pairs for FT_Get_First_Char / FT_Get_Next_Char, built on first use.
+    pub char_map: Option<Vec<(u32, u32)>>,
+    /// Usable `kern` subtables and the table's byte range inside `font_data`.
+    pub kern: Option<(kern::KernTable, std::ops::Range<usize>)>,
+    pub font_data: FontData,
     pub actual_face_index: u32,
     /// Vertical pixel size (ppem as a real number, FreeType 26.6 precision).
     /// Sizes created with FT_New_Size (owned by the face, freed by FT_Done_Face).
@@ -734,21 +814,26 @@ struct OutlineAccumulator {
 }
 
 impl OutlineAccumulator {
-    fn new(scale_x: f32, scale_y: f32) -> Self {
-        Self {
-            points: Vec::new(),
-            tags: Vec::new(),
-            contours: Vec::new(),
-            sx: scale_x * 64.0,
-            sy: scale_y * 64.0,
-        }
+    /// Accumulator writing into recycled buffers: glyph loads reuse the face's outline storage
+    /// instead of allocating three vectors per glyph.
+    fn with_buffers(
+        mut points: Vec<FT_Vector>,
+        mut tags: Vec<c_char>,
+        mut contours: Vec<c_short>,
+        scale_x: f32,
+        scale_y: f32,
+    ) -> Self {
+        points.clear();
+        tags.clear();
+        contours.clear();
+        Self { points, tags, contours, sx: scale_x * 64.0, sy: scale_y * 64.0 }
     }
 
     #[inline]
     fn push(&mut self, x: f32, y: f32, tag: c_char) {
         self.points.push(FT_Vector {
-            x: (x * self.sx).round() as c_long,
-            y: (y * self.sy).round() as c_long,
+            x: honey_core::fastmath::round_f32_i64(x * self.sx) as c_long,
+            y: honey_core::fastmath::round_f32_i64(y * self.sy) as c_long,
         });
         self.tags.push(tag);
     }
@@ -907,7 +992,7 @@ pub extern "C" fn FT_New_Memory_Face(
         return 1;
     }
 
-    let font_bytes = unsafe { slice::from_raw_parts(file_base, file_size as usize) }.to_vec();
+    let font_bytes = FontData::Borrowed { ptr: file_base, len: file_size as usize };
     init_face_from_bytes(font_bytes, face_index, aface)
 }
 
@@ -929,7 +1014,7 @@ pub extern "C" fn FT_New_Face(
         Err(_) => return 1,
     };
 
-    let font_bytes = match fs::read(path) {
+    let font_bytes = match FontData::map_file(path) {
         Ok(b) => b,
         Err(_) => return 2, // Cannot open resource
     };
@@ -1021,7 +1106,7 @@ pub unsafe extern "C" fn FT_Open_Face(
     }
     if ((*args).flags & FT_OPEN_STREAM) != 0 && !(*args).stream.is_null() {
         if let Some(bytes) = read_stream_bytes((*args).stream) {
-            return init_face_from_bytes(bytes, face_index, aface);
+            return init_face_from_bytes(FontData::Owned(bytes), face_index, aface);
         }
     }
     1
@@ -1038,7 +1123,7 @@ pub unsafe extern "C" fn FT_Attach_Stream(_face: *mut FT_FaceRec, _parameters: *
 }
 
 fn init_face_from_bytes(
-    font_bytes: Vec<u8>,
+    font_bytes: FontData,
     face_index: c_long,
     aface: *mut *mut FT_FaceRec,
 ) -> c_int {
@@ -1183,7 +1268,10 @@ fn init_face_from_bytes(
     let face_h = typo_asc - typo_desc + typo_gap;
 
     let mut context = Box::new(FaceContext {
+        parsed: None,
         color: colr::ColorData::default(),
+        kern: None,
+        char_map: None,
         stream: FT_StreamRec {
             base: ptr::null_mut(),
             size: 0,
@@ -1281,10 +1369,19 @@ fn init_face_from_bytes(
     // so the color tables can be referenced by address (FreeType's opaque paint pointers).
     if let Ok(f) = HoneyFace::from_slice(&context.font_data, actual_index) {
         let color = colr::ColorData::load(f.table_data(*b"COLR"), f.table_data(*b"CPAL"), is_var);
+        let base = context.font_data.as_ptr() as usize;
+        let kern = f.table_data(*b"kern").and_then(|t| {
+            let start = t.as_ptr() as usize - base;
+            kern::KernTable::load(t).map(|k| (k, start..start + t.len()))
+        });
         context.color = color;
+        context.kern = kern;
     }
 
-    let mut computed_face_flags: c_long = FT_FACE_FLAG_SCALABLE | FT_FACE_FLAG_HORIZONTAL | FT_FACE_FLAG_SFNT | FT_FACE_FLAG_KERNING;
+    let mut computed_face_flags: c_long = FT_FACE_FLAG_SCALABLE | FT_FACE_FLAG_HORIZONTAL | FT_FACE_FLAG_SFNT;
+    if context.kern.is_some() {
+        computed_face_flags |= FT_FACE_FLAG_KERNING;
+    }
     if context.color.has_colr() {
         computed_face_flags |= FT_FACE_FLAG_COLOR;
     }
@@ -1360,7 +1457,7 @@ fn init_face_from_bytes(
         (*ctx).size_obj.face = face_raw;
         // font_data is never resized after this point, so the stream base stays valid.
         (*ctx).stream.base = (*ctx).font_data.as_ptr() as *mut c_uchar;
-        (*ctx).stream.size = (*ctx).font_data.len() as c_ulong;
+        (*ctx).stream.size = (&(*ctx).font_data).len() as c_ulong;
         (*face_raw).stream = &mut (*ctx).stream as *mut FT_StreamRec as *mut c_void;
         *aface = face_raw;
     }
@@ -1439,16 +1536,6 @@ unsafe fn active_size(face: *mut FT_FaceRec) -> *mut FT_SizeRec {
         &mut (*(*face).internal).size_obj
     } else {
         s
-    }
-}
-
-/// Vertical pixel size of a size object.
-unsafe fn size_pixels(size: *const FT_SizeRec) -> f32 {
-    let i = (*size).internal as *const SizeInternal;
-    if i.is_null() {
-        0.0
-    } else {
-        (*i).pixel_size
     }
 }
 
@@ -1569,6 +1656,14 @@ pub unsafe extern "C" fn FT_Get_First_Char(face: *mut FT_FaceRec, agindex: *mut 
         }
         return 0;
     }
+    // FreeType checks U+0000 itself first; FT_Get_Next_Char only looks above its argument.
+    let gid = FT_Get_Char_Index(face, 0);
+    if gid != 0 && (gid as c_long) < (*face).num_glyphs {
+        if !agindex.is_null() {
+            *agindex = gid;
+        }
+        return 0;
+    }
     FT_Get_Next_Char(face, 0, agindex)
 }
 
@@ -1591,19 +1686,23 @@ pub unsafe extern "C" fn FT_Get_Next_Char(
         }
         return 0;
     }
-    if let Some(hf) = ctx_face(ctx) {
+    if (*ctx).char_map.is_none() {
+        // One pass over the cmap instead of probing every code point up to U+10FFFF on each call
+        // (that made a full `fc-cache -f` 7x slower than with FreeType).
+        // FreeType skips mappings to glyphs past `num_glyphs`.
+        let num_glyphs = (*face).num_glyphs.max(0) as u32;
+        let mut map = ctx_face(ctx).map(|hf| hf.char_map()).unwrap_or_default();
+        map.retain(|&(_, gid)| gid < num_glyphs);
+        (*ctx).char_map = Some(map);
+    }
+    if let Some(map) = &(*ctx).char_map {
         let start = (char_code as u32).saturating_add(1);
-        for code in start..=0x10FFFF {
-            if let Some(ch) = char::from_u32(code) {
-                if let Some(gid) = hf.glyph_index(ch) {
-                    if gid > 0 {
-                        if !agindex.is_null() {
-                            *agindex = gid;
-                        }
-                        return code as c_ulong;
-                    }
-                }
+        let i = map.partition_point(|&(c, _)| c < start);
+        if let Some(&(code, gid)) = map.get(i) {
+            if !agindex.is_null() {
+                *agindex = gid;
             }
+            return code as c_ulong;
         }
     }
     if !agindex.is_null() {
@@ -1675,7 +1774,13 @@ pub unsafe extern "C" fn FT_Load_Glyph(
         (x_scale as f32 / 65536.0 / 64.0, y_scale as f32 / 65536.0 / 64.0)
     };
 
-    let mut accum = OutlineAccumulator::new(px_per_unit_x, px_per_unit_y);
+    let mut accum = OutlineAccumulator::with_buffers(
+        std::mem::take(&mut (*ctx).outline_points),
+        std::mem::take(&mut (*ctx).outline_tags),
+        std::mem::take(&mut (*ctx).outline_contours),
+        px_per_unit_x,
+        px_per_unit_y,
+    );
     let has_cubics = hf.outline_glyph(glyph_index, &mut accum).is_some() && accum.tags.contains(&2);
     accum.close();
     (*ctx).outline_points = accum.points;
@@ -2236,41 +2341,41 @@ pub unsafe extern "C" fn FT_Get_Kerning(
     face: *mut FT_FaceRec,
     left_glyph: c_uint,
     right_glyph: c_uint,
-    _kern_mode: c_uint,
+    kern_mode: c_uint,
     akerning: *mut FT_Vector,
 ) -> c_int {
-    if face.is_null() || akerning.is_null() {
-        return 1;
+    const FT_KERNING_UNFITTED: c_uint = 1;
+    const FT_KERNING_UNSCALED: c_uint = 2;
+    if face.is_null() || (*face).internal.is_null() {
+        return 0x23; // Invalid_Face_Handle
     }
-    (*akerning).x = 0;
-    (*akerning).y = 0;
-
-    let ctx = (*face).internal;
-    if ctx.is_null() {
-        return 0;
+    if akerning.is_null() {
+        return FT_ERR_INVALID_ARGUMENT;
     }
-    if let Some(hf) = ctx_face(ctx) {
-        if let Some(kern_data) = hf.table_data(*b"kern") {
-            if kern_data.len() >= 18 {
-                let n_pairs = u16::from_be_bytes([kern_data[10], kern_data[11]]) as usize;
-                let mut pos = 18;
-                for _ in 0..n_pairs {
-                    if pos + 6 > kern_data.len() {
-                        break;
-                    }
-                    let left = u16::from_be_bytes([kern_data[pos], kern_data[pos + 1]]) as c_uint;
-                    let right = u16::from_be_bytes([kern_data[pos + 2], kern_data[pos + 3]]) as c_uint;
-                    let val = i16::from_be_bytes([kern_data[pos + 4], kern_data[pos + 5]]);
-                    if left == left_glyph && right == right_glyph {
-                        let scale = size_pixels(active_size(face)) / (hf.units_per_em().max(1) as f32);
-                        (*akerning).x = (val as f32 * scale * 64.0) as c_long;
-                        return 0;
-                    }
-                    pos += 6;
-                }
+    let ctx = &*(*face).internal;
+    let mut x: c_long = match &ctx.kern {
+        Some((table, range)) => table.get(&ctx.font_data[range.clone()], left_glyph, right_glyph) as c_long,
+        None => 0,
+    };
+    let mut y: c_long = 0;
+    if kern_mode != FT_KERNING_UNSCALED {
+        let m = &(*active_size(face)).metrics;
+        x = FT_MulFix(x, m.x_scale);
+        y = FT_MulFix(y, m.y_scale);
+        if kern_mode != FT_KERNING_UNFITTED {
+            // FreeType scales kerning down below 25 ppem so rounding does not exaggerate it.
+            if m.x_ppem < 25 {
+                x = ft_mul_div(x, m.x_ppem as c_long, 25);
             }
+            if m.y_ppem < 25 {
+                y = ft_mul_div(y, m.y_ppem as c_long, 25);
+            }
+            x = (x + 32) & !63;
+            y = (y + 32) & !63;
         }
     }
+    (*akerning).x = x;
+    (*akerning).y = y;
     0
 }
 
@@ -2760,59 +2865,86 @@ unsafe fn offset_outline(o: &mut FT_Outline, hx: f64, hy: f64, shift: (f64, f64)
     // TrueType (clockwise) outlines keep ink on the right of each edge: outward normal = left.
     let sign: f64 = if area < 0 { 1.0 } else { -1.0 };
     let pts = slice::from_raw_parts_mut(o.points, n_points);
-    let ends = slice::from_raw_parts(o.contours, n_contours).to_vec();
+    let ends = slice::from_raw_parts(o.contours, n_contours);
 
     let unit = |ax: f64, ay: f64| -> Option<(f64, f64)> {
-        let len = ax.hypot(ay);
+        let len = (ax * ax + ay * ay).sqrt();
         (len > 1e-9).then(|| (ax / len, ay / len))
     };
 
-    let mut first = 0usize;
-    for end in ends {
-        let last = end.max(0) as usize;
-        if last < first || last >= n_points {
-            return FT_ERR_INVALID_OUTLINE;
+    OFFSET_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (orig, next_dir) = &mut *scratch;
+        let mut first = 0usize;
+        for &end in ends {
+            let last = end.max(0) as usize;
+            if last < first || last >= n_points {
+                return FT_ERR_INVALID_OUTLINE;
+            }
+            orig.clear();
+            orig.extend(pts[first..=last].iter().map(|p| (p.x as f64, p.y as f64)));
+            let n = orig.len();
+            // Direction from each point to its next distinct point, computed once per edge. The
+            // incoming direction of a point is the outgoing one of its previous distinct point.
+            next_dir.clear();
+            for k in 0..n {
+                let cur = orig[k];
+                let mut dir = None;
+                for step in 1..n {
+                    let p = orig[(k + step) % n];
+                    if let Some(u) = unit(p.0 - cur.0, p.1 - cur.1) {
+                        dir = Some(u);
+                        break;
+                    }
+                }
+                next_dir.push(dir);
+            }
+            for k in 0..n {
+                let cur = orig[k];
+                let mut prev = None;
+                for step in 1..n {
+                    let j = (k + n - step) % n;
+                    let p = orig[j];
+                    if p.0 != cur.0 || p.1 != cur.1 {
+                        // Same value as unit(cur - p): `p`'s next distinct point has `cur`'s coordinates.
+                        prev = if (cur.0 - p.0) * (cur.0 - p.0) + (cur.1 - p.1) * (cur.1 - p.1) > 1e-18 {
+                            next_dir[j]
+                        } else {
+                            unit(cur.0 - p.0, cur.1 - p.1)
+                        };
+                        if prev.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let next = next_dir[k];
+                let (mut dx, mut dy) = (0.0, 0.0);
+                if let (Some(i), Some(o2)) = (prev, next) {
+                    let d = i.0 * o2.0 + i.1 * o2.1;
+                    // Skip the mitre on near-reversals (> ~160 degrees), like FreeType.
+                    if d > -0.9375 {
+                        let nx = sign * -(i.1 + o2.1);
+                        let ny = sign * (i.0 + o2.0);
+                        let q = 1.0 + d;
+                        dx = nx * hx / q;
+                        dy = ny * hy / q;
+                    }
+                }
+                let p = &mut pts[first + k];
+                p.x = honey_core::fastmath::round_f64_i64(cur.0 + shift.0 + dx) as c_long;
+                p.y = honey_core::fastmath::round_f64_i64(cur.1 + shift.1 + dy) as c_long;
+            }
+            first = last + 1;
         }
-        let orig: Vec<(f64, f64)> = pts[first..=last].iter().map(|p| (p.x as f64, p.y as f64)).collect();
-        let n = orig.len();
-        for k in 0..n {
-            let cur = orig[k];
-            // Nearest distinct neighbours (skip coincident points).
-            let mut prev = None;
-            for step in 1..n {
-                let p = orig[(k + n - step) % n];
-                if let Some(u) = unit(cur.0 - p.0, cur.1 - p.1) {
-                    prev = Some(u);
-                    break;
-                }
-            }
-            let mut next = None;
-            for step in 1..n {
-                let p = orig[(k + step) % n];
-                if let Some(u) = unit(p.0 - cur.0, p.1 - cur.1) {
-                    next = Some(u);
-                    break;
-                }
-            }
-            let (mut dx, mut dy) = (0.0, 0.0);
-            if let (Some(i), Some(o2)) = (prev, next) {
-                let d = i.0 * o2.0 + i.1 * o2.1;
-                // Skip the mitre on near-reversals (> ~160 degrees), like FreeType.
-                if d > -0.9375 {
-                    let nx = sign * -(i.1 + o2.1);
-                    let ny = sign * (i.0 + o2.0);
-                    let q = 1.0 + d;
-                    dx = nx * hx / q;
-                    dy = ny * hy / q;
-                }
-            }
-            let p = &mut pts[first + k];
-            p.x = (cur.0 + shift.0 + dx).round() as c_long;
-            p.y = (cur.1 + shift.1 + dy).round() as c_long;
-        }
-        first = last + 1;
-    }
-    0
+        0
+    })
+}
+
+thread_local! {
+    /// Per-thread scratch for `offset_outline` (contour points and edge directions), so dilating a
+    /// glyph does not allocate.
+    static OFFSET_SCRATCH: std::cell::RefCell<(Vec<(f64, f64)>, Vec<Option<(f64, f64)>>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 #[no_mangle]
@@ -3297,9 +3429,10 @@ pub unsafe extern "C" fn FT_Get_Transform(
 
 #[no_mangle]
 pub extern "C" fn FT_MulFix(a: c_long, b: c_long) -> c_long {
-    let prod = (a as i128) * (b as i128);
-    let rounded = prod + 0x8000;
-    (rounded >> 16) as c_long
+    // FreeType's 64-bit `FT_MulFix`: (ab + 0x8000 - (ab < 0)) >> 16, i.e. round half away from
+    // zero. Rounding half up instead was off by one on negative products (kerning, clip boxes).
+    let p = (a as i64).wrapping_mul(b as i64);
+    (p.wrapping_add(0x8000 - (p < 0) as i64) >> 16) as c_long
 }
 
 #[no_mangle]
@@ -4483,7 +4616,7 @@ unsafe fn face_fvar(face: *mut FT_FaceRec) -> Option<(*mut FaceContext, Vec<hone
         return None;
     }
     let ctx = (*face).internal;
-    let data: &[u8] = slice::from_raw_parts((*ctx).font_data.as_ptr(), (*ctx).font_data.len());
+    let data: &[u8] = &(&(*ctx).font_data)[..];
     let hf = HoneyFace::from_slice(data, (*ctx).actual_face_index).ok()?;
     let axes = hf.variation_axes();
     if axes.is_empty() {

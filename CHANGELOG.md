@@ -35,6 +35,14 @@ Validacion en KDE Plasma 6.8 (Wayland, Qt 6.11) sobre Fedora 44 en una maquina v
 - Nuevo `examples/pango_specimen.c`: la pagina del especimen Qt dibujada con Pango y cairo-ft, la ruta de GTK 4, libadwaita y GNOME Shell.
 - Nuevo `NOTICE` con la atribucion a The FreeType Project de las rutinas que siguen sus algoritmos.
 - `examples/quartz_ink_probe.c`: imprime la matriz de pixeles de un glifo en la notacion de quartzFree y su energia de tinta. `examples/qt_specimen.cpp` acepta `HONEY_SPECIMEN_FAMILY` para cambiar de familia.
+- Latencia de renderizado medida con el nuevo `examples/bench_latency.c` (FreeType y Honey cargados con `dlopen` en el mismo proceso) y corregida:
+  - La cara analizada (`HoneyFace`) se guarda en el contexto en lugar de reanalizar la fuente en cada llamada: `FT_Get_Char_Index`, `FT_Get_Advance` y `FT_Get_Kerning` pasan de ~500 ns (30-85 veces FreeType) a 14-69 ns.
+  - `FT_New_Face` proyecta el archivo con `mmap` y `FT_New_Memory_Face` usa el bufer del cliente sin copiarlo, como exige FreeType: abrir Noto Color Emoji pasa de 1.1 ms a menos que FreeType.
+  - Tabla `kern` (formato 0) cargada una vez con la semantica de `ttkern.c` (busqueda binaria si los pares estan ordenados, subtablas de sustitucion) y los tres modos de `FT_Get_Kerning` (`DEFAULT` con el ajuste por debajo de 25 ppem, `UNFITTED`, `UNSCALED`). `FT_FACE_FLAG_KERNING` solo se activa si existe esa tabla, como en FreeType.
+  - `FT_MulFix` redondea como la version de 64 bits de FreeType (antes diferia en 1 unidad con productos negativos).
+  - `FT_Get_First_Char` devuelve U+0000 cuando la fuente lo mapea, y `FT_Get_Next_Char` usa un mapa de caracteres ordenado en lugar de probar cada codigo: `fc-cache -f` pasa de 8.6 s (GNOME, 97 fuentes) y 26.4 s (KDE, 191 fuentes) a 1.12 s y 1.25 s, igual que FreeType.
+  - Rasterizador y dilatacion sin llamadas a libm (`floor`, `ceil`, `round` e `hypot` exactos en linea, nuevo `honey_core::fastmath`), buferes de contorno reutilizados y vectores unitarios calculados una sola vez por borde. Salida identica pixel a pixel (hash de 69864 bitmaps sin cambios).
+  - Resultado de extremo a extremo: primer pintado de una pagina de 300 lineas con Pango igual o mas rapido que FreeType (Cantarell 13: 63 ms frente a 92 ms) y con Qt a 2-4% de FreeType. `fc-query` identico a FreeType en las 191 fuentes de KDE y las 36 de GNOME; paridad diferencial 14151/0 (KDE) y 9515/0 (GNOME), sin errores en valgrind.
 
 ## 0.7.0
 

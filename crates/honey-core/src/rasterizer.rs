@@ -3,6 +3,8 @@
 //! Replicates Quartz anti-hinting philosophy: outlines retain their natural Bezier geometry
 //! and are sampled with subpixel fractional offsets (1/64 pixel precision) without grid snapping.
 
+use crate::fastmath::{ceil_nonneg, floor_nonneg};
+
 /// 2D point with subpixel floating-point coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
@@ -150,9 +152,10 @@ impl Accumulator {
             let xa = x.clamp(0.0, max_x);
             let xb = x_next.clamp(0.0, max_x);
             let (x0, x1) = if xa < xb { (xa, xb) } else { (xb, xa) };
-            let x0_floor = x0.floor();
+            // x0, x1 are clamped to [0, width]: exact inline floor/ceil (no libm call).
+            let x0_floor = floor_nonneg(x0);
             let x0i = x0_floor as isize;
-            let x1_ceil = x1.ceil();
+            let x1_ceil = ceil_nonneg(x1);
             let x1i = x1_ceil as isize;
 
             if x1i <= x0i + 1 {
@@ -189,8 +192,8 @@ impl Accumulator {
     fn quad(&mut self, p0: Point, c: Point, p2: Point) {
         let ddx = p0.x - 2.0 * c.x + p2.x;
         let ddy = p0.y - 2.0 * c.y + p2.y;
-        let dd = ddx.hypot(ddy);
-        let n = ((dd / (8.0 * FLATTEN_TOLERANCE)).sqrt().ceil() as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
+        let dd = (ddx * ddx + ddy * ddy).sqrt();
+        let n = (ceil_nonneg((dd / (8.0 * FLATTEN_TOLERANCE)).sqrt()) as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
         let mut prev = p0;
         for step in 1..=n {
             let t = step as f32 / n as f32;
@@ -205,10 +208,11 @@ impl Accumulator {
     }
 
     fn cubic(&mut self, p0: Point, c1: Point, c2: Point, p3: Point) {
-        let dd1 = (p0.x - 2.0 * c1.x + c2.x).hypot(p0.y - 2.0 * c1.y + c2.y);
-        let dd2 = (c1.x - 2.0 * c2.x + p3.x).hypot(c1.y - 2.0 * c2.y + p3.y);
+        let len = |x: f32, y: f32| (x * x + y * y).sqrt();
+        let dd1 = len(p0.x - 2.0 * c1.x + c2.x, p0.y - 2.0 * c1.y + c2.y);
+        let dd2 = len(c1.x - 2.0 * c2.x + p3.x, c1.y - 2.0 * c2.y + p3.y);
         let dd = dd1.max(dd2);
-        let n = ((0.75 * dd / FLATTEN_TOLERANCE).sqrt().ceil() as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
+        let n = (ceil_nonneg((0.75 * dd / FLATTEN_TOLERANCE).sqrt()) as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
         let mut prev = p0;
         for step in 1..=n {
             let t = step as f32 / n as f32;

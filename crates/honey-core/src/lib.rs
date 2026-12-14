@@ -4,6 +4,7 @@
 //! low-level OS typography pipeline in Rust.
 
 pub mod dilation;
+pub mod fastmath;
 pub mod font;
 pub mod gamma;
 pub mod rasterizer;

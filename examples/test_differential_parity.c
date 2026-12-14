@@ -89,6 +89,10 @@ typedef struct {
     FT_Bool (*Get_Paint_Layers)(FT_Face, FT_LayerIterator *, FT_OpaquePaint *);
     FT_Bool (*Get_Colorline_Stops)(FT_Face, FT_ColorStop *, FT_ColorStopIterator *);
     FT_Bool (*Get_Paint)(FT_Face, FT_OpaquePaint, FT_COLR_Paint *);
+    FT_Error (*Get_Kerning)(FT_Face, FT_UInt, FT_UInt, FT_UInt, FT_Vector *);
+    FT_Long (*MulFix)(FT_Long, FT_Long);
+    FT_ULong (*Get_First_Char)(FT_Face, FT_UInt *);
+    FT_ULong (*Get_Next_Char)(FT_Face, FT_ULong, FT_UInt *);
     FT_Library lib;
 } Engine;
 
@@ -137,7 +141,7 @@ static void load_engine(Engine *e, const char *name, const char *path) {
     L(Get_Font_Format); L(Error_String); L(Get_MM_WeightVector); L(Set_MM_WeightVector);
     L(Get_CMap_Format); L(Palette_Data_Get); L(Palette_Select); L(Get_Color_Glyph_Layer);
     L(Get_Color_Glyph_Paint); L(Get_Color_Glyph_ClipBox); L(Get_Paint_Layers);
-    L(Get_Colorline_Stops); L(Get_Paint);
+    L(Get_Colorline_Stops); L(Get_Paint); L(Get_Kerning); L(MulFix); L(Get_First_Char); L(Get_Next_Char);
 #undef L
     if (e->Init_FreeType(&e->lib)) {
         fprintf(stderr, "%s: FT_Init_FreeType failed\n", name);
@@ -973,6 +977,69 @@ static void compare_colr(Engine *ref, Engine *hon, const char *path) {
     hon->Done_Face(hf);
 }
 
+/* `kern` table: FT_HAS_KERNING and every pair of a sample text in the three kerning modes, at
+ * sizes below 25 ppem (FreeType scales kerning down there) and above. */
+static void compare_kerning(Engine *ref, Engine *hon, const char *path) {
+    FT_Face rf, hf;
+    if (ref->New_Face(ref->lib, path, 0, &rf) || hon->New_Face(hon->lib, path, 0, &hf)) return;
+    static const FT_Long mf[] = { 0, 1, -1, 0x8000, -0x8000, 0x7FFF, -0x7FFF, 0x18000, -0x18000, 123456, -98765,
+                                  0x10000, -0x10000, 0x7FFFFFFF, -0x7FFFFFFF, 0x123456789L, -0x123456789L };
+    int mbad = 0;
+    for (size_t i = 0; i < sizeof mf / sizeof mf[0]; i++)
+        for (size_t j = 0; j < sizeof mf / sizeof mf[0]; j++)
+            if (ref->MulFix(mf[i], mf[j]) != hon->MulFix(mf[i], mf[j]) && mbad++ < 3)
+                printf("  [diff] FT_MulFix(%ld, %ld): %ld vs %ld\n", mf[i], mf[j], ref->MulFix(mf[i], mf[j]),
+                       hon->MulFix(mf[i], mf[j]));
+    CHECK(mbad == 0, "FT_MulFix: %d of %zu products differ", mbad, (sizeof mf / sizeof mf[0]) * (sizeof mf / sizeof mf[0]));
+    CHECK(FT_HAS_KERNING(rf) == FT_HAS_KERNING(hf), "%s FT_HAS_KERNING %d vs %d", path,
+          FT_HAS_KERNING(rf) != 0, FT_HAS_KERNING(hf) != 0);
+    const char *text = "AVATAR Type LTA Wa Yo P. F, To Tr Ty Vo We Ya AWAY \"quoted\" 7/4 L'Y";
+    double sizes[] = { 10, 13.5, 40 };
+    int bad = 0, total = 0;
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        ref->Set_Char_Size(rf, 0, (FT_F26Dot6)(sizes[s] * 64), 96, 96);
+        hon->Set_Char_Size(hf, 0, (FT_F26Dot6)(sizes[s] * 64), 96, 96);
+        for (const char *c = text; c[1]; c++) {
+            FT_UInt l = ref->Get_Char_Index(rf, (unsigned char)c[0]), r = ref->Get_Char_Index(rf, (unsigned char)c[1]);
+            for (FT_UInt mode = 0; mode <= 2; mode++) {
+                FT_Vector a = { 1, 1 }, b = { 2, 2 };
+                FT_Error ea = ref->Get_Kerning(rf, l, r, mode, &a), eb = hon->Get_Kerning(hf, l, r, mode, &b);
+                total++;
+                if (ea != eb || a.x != b.x || a.y != b.y) {
+                    if (bad++ < 3)
+                        printf("  [diff] %s %.1fpx '%c%c' mode %u: (%ld,%ld) vs (%ld,%ld)\n", path, sizes[s], c[0],
+                               c[1], mode, a.x, a.y, b.x, b.y);
+                }
+            }
+        }
+    }
+    CHECK(bad == 0, "%s: %d of %d kerning queries differ", path, bad, total);
+    ref->Done_Face(rf);
+    hon->Done_Face(hf);
+}
+
+/* Character iteration (fontconfig builds every charset this way): FT_Get_First_Char and
+ * FT_Get_Next_Char must visit the same (code point, glyph) pairs in the same order. */
+static void compare_char_iteration(Engine *ref, Engine *hon, const char *path) {
+    FT_Face rf, hf;
+    if (ref->New_Face(ref->lib, path, 0, &rf) || hon->New_Face(hon->lib, path, 0, &hf)) return;
+    FT_UInt rg = 0, hg = 0;
+    FT_ULong rc = ref->Get_First_Char(rf, &rg), hc = hon->Get_First_Char(hf, &hg);
+    long n = 0, bad = 0;
+    while (rg != 0 || hg != 0) {
+        if (rc != hc || rg != hg) {
+            if (bad++ < 3) printf("  [diff] %s char #%ld: U+%04lX/%u vs U+%04lX/%u\n", path, n, rc, rg, hc, hg);
+            if (bad > 50) break;
+        }
+        n++;
+        if (rg) rc = ref->Get_Next_Char(rf, rc, &rg);
+        if (hg) hc = hon->Get_Next_Char(hf, hc, &hg);
+    }
+    CHECK(bad == 0, "%s: %ld of %ld mapped characters differ", path, bad, n);
+    ref->Done_Face(rf);
+    hon->Done_Face(hf);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s libhoney_shim.so [fonts...]\n", argv[0]);
@@ -1033,13 +1100,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    for (int i = 0; argc <= 2 && defaults[i]; i++)
+        if (access(defaults[i], R_OK) == 0) compare_kerning(&ref, &hon, defaults[i]);
+
+    for (int i = 0; argc <= 2 && defaults[i]; i++)
+        if (access(defaults[i], R_OK) == 0) compare_char_iteration(&ref, &hon, defaults[i]);
+
     const char *color_fonts[] = {
         "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf",
         "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf", /* no COLR: flags and empty palette */
         NULL,
     };
     for (int i = 0; argc <= 2 && color_fonts[i]; i++)
-        if (access(color_fonts[i], R_OK) == 0) compare_colr(&ref, &hon, color_fonts[i]);
+        if (access(color_fonts[i], R_OK) == 0) {
+            compare_colr(&ref, &hon, color_fonts[i]);
+            compare_char_iteration(&ref, &hon, color_fonts[i]);
+        }
 
     printf("\n=================================================================\n");
     printf("  differential parity: %d passed, %d failed\n", g_pass, g_fail);
