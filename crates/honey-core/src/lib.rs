@@ -8,6 +8,7 @@ pub mod fastmath;
 pub mod font;
 pub mod gamma;
 pub mod rasterizer;
+pub mod ttglyf;
 
 pub use dilation::{
     compute_dilation_factor, compute_dilation_factor_with_profile, compute_ink_energy, dilate_mask,

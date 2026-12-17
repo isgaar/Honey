@@ -106,12 +106,20 @@ struct Accumulator {
 
 impl Accumulator {
     fn new(width: usize, height: usize) -> Self {
+        Self::with_cells(width, height, Vec::new())
+    }
+
+    /// Accumulator over a recycled cell buffer (cleared and resized, no new allocation once the
+    /// buffer has grown to the largest glyph seen).
+    fn with_cells(width: usize, height: usize, mut cells: Vec<f32>) -> Self {
         let stride = width + 2;
+        cells.clear();
+        cells.resize(stride * height, 0.0);
         Self {
             width,
             height,
             stride,
-            cells: vec![0.0; stride * height],
+            cells,
         }
     }
 
@@ -229,17 +237,24 @@ impl Accumulator {
     /// Integrate the signed area deltas row by row into an 8-bit coverage mask (non-zero rule).
     fn into_mask(self) -> Vec<u8> {
         let mut out = vec![0u8; self.width * self.height];
+        self.write_mask(&mut out, self.width);
+        out
+    }
+
+    /// Integrate into `dst`, one `width`-byte row every `pitch` bytes (top-down).
+    fn write_mask(&self, dst: &mut [u8], pitch: usize) {
         for row in 0..self.height {
             let mut acc = 0.0f32;
             let cells = &self.cells[row * self.stride..row * self.stride + self.width];
-            let dst = &mut out[row * self.width..(row + 1) * self.width];
-            for (cell, px) in cells.iter().zip(dst.iter_mut()) {
+            let Some(out) = dst.get_mut(row * pitch..row * pitch + self.width) else {
+                return;
+            };
+            for (cell, px) in cells.iter().zip(out.iter_mut()) {
                 acc += *cell;
                 let cov = acc.abs().min(1.0);
                 *px = (cov * 255.0 + 0.5) as u8;
             }
         }
-        out
     }
 }
 
@@ -265,7 +280,25 @@ impl QuartzRasterizer {
     /// Open contours are closed implicitly, matching the non-zero fill semantics of FreeType
     /// and CoreGraphics.
     pub fn rasterize(&self, outline: &GlyphOutline) -> RasterBitmap {
-        let mut acc = Accumulator::new(self.width, self.height);
+        let acc = self.accumulate(outline, Accumulator::new(self.width, self.height));
+        RasterBitmap {
+            width: self.width,
+            height: self.height,
+            left: 0,
+            top: 0,
+            buffer: acc.into_mask(),
+        }
+    }
+
+    /// Rasterize straight into `dst` (rows of `width` coverage bytes every `pitch` bytes), using
+    /// `cells` as recyclable accumulation scratch: the glyph cache hot path allocates nothing.
+    pub fn rasterize_into(&self, outline: &GlyphOutline, cells: &mut Vec<f32>, dst: &mut [u8], pitch: usize) {
+        let acc = self.accumulate(outline, Accumulator::with_cells(self.width, self.height, std::mem::take(cells)));
+        acc.write_mask(dst, pitch.max(self.width));
+        *cells = acc.cells;
+    }
+
+    fn accumulate(&self, outline: &GlyphOutline, mut acc: Accumulator) -> Accumulator {
         let ox = self.subpixel_offset_x;
         let oy = self.subpixel_offset_y;
         let shift = |p: &Point| Point::new(p.x + ox, p.y + oy);
@@ -309,14 +342,7 @@ impl QuartzRasterizer {
         if open {
             acc.line(curr, start);
         }
-
-        RasterBitmap {
-            width: self.width,
-            height: self.height,
-            left: 0,
-            top: 0,
-            buffer: acc.into_mask(),
-        }
+        acc
     }
 }
 

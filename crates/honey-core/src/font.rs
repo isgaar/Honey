@@ -587,3 +587,9 @@ mod tests {
         assert!(ink(&black.0) > ink(&regular.0) * 13 / 10, "wght=900 must add ink");
     }
 }
+
+impl<'a> crate::ttglyf::TableSource<'a> for HoneyFace<'a> {
+    fn table(&self, tag: [u8; 4]) -> Option<&'a [u8]> {
+        self.table_data(tag)
+    }
+}
