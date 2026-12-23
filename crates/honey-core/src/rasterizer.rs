@@ -3,7 +3,7 @@
 //! Replicates Quartz anti-hinting philosophy: outlines retain their natural Bezier geometry
 //! and are sampled with subpixel fractional offsets (1/64 pixel precision) without grid snapping.
 
-use crate::fastmath::{ceil_nonneg, floor_nonneg};
+use crate::fastmath::ceil_nonneg;
 
 /// 2D point with subpixel floating-point coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -105,10 +105,6 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn new(width: usize, height: usize) -> Self {
-        Self::with_cells(width, height, Vec::new())
-    }
-
     /// Accumulator over a recycled cell buffer (cleared and resized, no new allocation once the
     /// buffer has grown to the largest glyph seen).
     fn with_cells(width: usize, height: usize, mut cells: Vec<f32>) -> Self {
@@ -123,96 +119,121 @@ impl Accumulator {
         }
     }
 
-    #[inline(always)]
-    fn add(&mut self, row: usize, col: isize, value: f32) {
-        let col = col.clamp(0, self.stride as isize - 1) as usize;
-        self.cells[row * self.stride + col] += value;
-    }
-
     /// Accumulate one straight edge from `p0` to `p1` (pixel coordinates, y grows downwards).
     fn line(&mut self, p0: Point, p1: Point) {
         if (p0.y - p1.y).abs() <= f32::EPSILON {
             return;
         }
-        let (dir, top, bottom) = if p0.y < p1.y {
-            (1.0f32, p0, p1)
-        } else {
-            (-1.0f32, p1, p0)
-        };
+        // Edge direction and left/right order are close to random from one edge to the next:
+        // everything below uses selects instead of branches the CPU would mispredict.
+        let dir = (p1.y - p0.y).signum();
         let max_x = self.width as f32;
-        let dxdy = (bottom.x - top.x) / (bottom.y - top.y);
+        // Same quotient in both directions (numerator and denominator just swap sign).
+        let dxdy = (p1.x - p0.x) / (p1.y - p0.y);
+        let top_x = if p0.y < p1.y { p0.x } else { p1.x };
+        let top_y = min(p0.y, p1.y);
 
-        let y_start = top.y.max(0.0);
-        let y_end = bottom.y.min(self.height as f32);
+        let y_start = max(top_y, 0.0);
+        let y_end = min(max(p0.y, p1.y), self.height as f32);
         if y_start >= y_end {
             return;
         }
-        let mut x = top.x + (y_start - top.y) * dxdy;
-        let mut row = y_start as usize;
+        let mut x = top_x + (y_start - top_y) * dxdy;
+        if !(x.is_finite() && dxdy.is_finite()) {
+            return;
+        }
+        let first = y_start as usize;
+        let mut row_f = first as f32;
 
-        while row < self.height && (row as f32) < y_end {
-            let row_top = (row as f32).max(y_start);
-            let row_bottom = ((row + 1) as f32).min(y_end);
-            let dy = row_bottom - row_top;
+        if dxdy == 0.0 {
+            // Vertical stem edge: the column and its split are the same on every row.
+            let xa = min(max(x, 0.0), max_x);
+            let col = trunc_index(xa);
+            let mid = 0.5 * (xa + xa) - col as f32;
+            for cells in self.cells.chunks_exact_mut(self.stride).skip(first) {
+                if row_f >= y_end {
+                    break;
+                }
+                let row_top = max(row_f, y_start);
+                row_f += 1.0;
+                let d = (min(row_f, y_end) - row_top) * dir;
+                if let Some([c0, c1]) = cells.get_mut(col..col + 2) {
+                    *c0 += d - d * mid;
+                    *c1 += d * mid;
+                }
+            }
+            return;
+        }
+
+        for cells in self.cells.chunks_exact_mut(self.stride).skip(first) {
+            if row_f >= y_end {
+                break;
+            }
+            let row_top = max(row_f, y_start);
+            row_f += 1.0;
+            let dy = min(row_f, y_end) - row_top;
             let x_next = x + dxdy * dy;
             let d = dy * dir;
 
-            let xa = x.clamp(0.0, max_x);
-            let xb = x_next.clamp(0.0, max_x);
-            let (x0, x1) = if xa < xb { (xa, xb) } else { (xb, xa) };
-            // x0, x1 are clamped to [0, width]: exact inline floor/ceil (no libm call).
-            let x0_floor = floor_nonneg(x0);
-            let x0i = x0_floor as isize;
-            let x1_ceil = ceil_nonneg(x1);
-            let x1i = x1_ceil as isize;
+            let xa = min(max(x, 0.0), max_x);
+            let xb = min(max(x_next, 0.0), max_x);
+            let (x0, x1) = (min(xa, xb), max(xa, xb));
+            // x0, x1 are finite and clamped to [0, width]: exact inline floor/ceil.
+            let x0i = trunc_index(x0);
+            let x0_floor = x0i as f32;
+            let x1t = trunc_index(x1);
+            let x1i = x1t + usize::from((x1t as f32) < x1);
 
+            // Every column below is at most `x1i.max(x0i + 1) <= width + 1`, inside the row.
             if x1i <= x0i + 1 {
                 // Edge stays within a single pixel column on this row.
-                let mid = 0.5 * (xa + xb) - x0_floor;
-                self.add(row, x0i, d - d * mid);
-                self.add(row, x0i + 1, d * mid);
-            } else {
+                let right = d * (0.5 * (xa + xb) - x0_floor);
+                if let Some([c0, c1]) = cells.get_mut(x0i..x0i + 2) {
+                    *c0 += d - right;
+                    *c1 += right;
+                }
+            } else if let Some(span) = cells.get_mut(x0i..=x1i) {
                 let s = 1.0 / (x1 - x0);
                 let x0f = x0 - x0_floor;
                 let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f);
-                let x1f = x1 - x1_ceil + 1.0;
+                let x1f = x1 - x1i as f32 + 1.0;
                 let am = 0.5 * s * x1f * x1f;
-                self.add(row, x0i, d * a0);
-                if x1i == x0i + 2 {
-                    self.add(row, x0i + 1, d * (1.0 - a0 - am));
+                let n = span.len() - 1;
+                span[0] += d * a0;
+                if n == 2 {
+                    span[1] += d * (1.0 - a0 - am);
                 } else {
                     let a1 = s * (1.5 - x0f);
-                    self.add(row, x0i + 1, d * (a1 - a0));
-                    for xi in (x0i + 2)..(x1i - 1) {
-                        self.add(row, xi, d * s);
+                    span[1] += d * (a1 - a0);
+                    for c in &mut span[2..n - 1] {
+                        *c += d * s;
                     }
-                    let a2 = a1 + (x1i - x0i - 3) as f32 * s;
-                    self.add(row, x1i - 1, d * (1.0 - a2 - am));
+                    let a2 = a1 + (n - 3) as f32 * s;
+                    span[n - 1] += d * (1.0 - a2 - am);
                 }
-                self.add(row, x1i, d * am);
+                span[n] += d * am;
             }
 
             x = x_next;
-            row += 1;
         }
     }
 
     fn quad(&mut self, p0: Point, c: Point, p2: Point) {
         let ddx = p0.x - 2.0 * c.x + p2.x;
         let ddy = p0.y - 2.0 * c.y + p2.y;
-        let dd = (ddx * ddx + ddy * ddy).sqrt();
-        let n = (ceil_nonneg((dd / (8.0 * FLATTEN_TOLERANCE)).sqrt()) as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
+        let dd2 = ddx * ddx + ddy * ddy;
+        let n = quad_subdivisions(dd2);
+        let inv = n as f32;
         let mut prev = p0;
-        for step in 1..=n {
-            let t = step as f32 / n as f32;
+        for step in 1..n {
+            let t = step as f32 / inv;
             let it = 1.0 - t;
-            let pt = Point::new(
-                it * it * p0.x + 2.0 * it * t * c.x + t * t * p2.x,
-                it * it * p0.y + 2.0 * it * t * c.y + t * t * p2.y,
-            );
+            let (w0, w1, w2) = (it * it, 2.0 * it * t, t * t);
+            let pt = Point::new(w0 * p0.x + w1 * c.x + w2 * p2.x, w0 * p0.y + w1 * c.y + w2 * p2.y);
             self.line(prev, pt);
             prev = pt;
         }
+        self.line(prev, p2);
     }
 
     fn cubic(&mut self, p0: Point, c1: Point, c2: Point, p3: Point) {
@@ -220,41 +241,192 @@ impl Accumulator {
         let dd1 = len(p0.x - 2.0 * c1.x + c2.x, p0.y - 2.0 * c1.y + c2.y);
         let dd2 = len(c1.x - 2.0 * c2.x + p3.x, c1.y - 2.0 * c2.y + p3.y);
         let dd = dd1.max(dd2);
-        let n = (ceil_nonneg((0.75 * dd / FLATTEN_TOLERANCE).sqrt()) as usize).clamp(1, MAX_CURVE_SUBDIVISIONS);
+        let n = subdivisions((0.75 * dd / FLATTEN_TOLERANCE).sqrt());
+        let inv = n as f32;
         let mut prev = p0;
-        for step in 1..=n {
-            let t = step as f32 / n as f32;
+        for step in 1..n {
+            let t = step as f32 / inv;
             let it = 1.0 - t;
+            let (w0, w1, w2, w3) = (it * it * it, 3.0 * it * it * t, 3.0 * it * t * t, t * t * t);
             let pt = Point::new(
-                it * it * it * p0.x + 3.0 * it * it * t * c1.x + 3.0 * it * t * t * c2.x + t * t * t * p3.x,
-                it * it * it * p0.y + 3.0 * it * it * t * c1.y + 3.0 * it * t * t * c2.y + t * t * t * p3.y,
+                w0 * p0.x + w1 * c1.x + w2 * c2.x + w3 * p3.x,
+                w0 * p0.y + w1 * c1.y + w2 * c2.y + w3 * p3.y,
             );
             self.line(prev, pt);
             prev = pt;
         }
+        self.line(prev, p3);
     }
 
-    /// Integrate the signed area deltas row by row into an 8-bit coverage mask (non-zero rule).
-    fn into_mask(self) -> Vec<u8> {
-        let mut out = vec![0u8; self.width * self.height];
-        self.write_mask(&mut out, self.width);
-        out
-    }
-
-    /// Integrate into `dst`, one `width`-byte row every `pitch` bytes (top-down).
+    /// Integrate the signed area deltas row by row into an 8-bit coverage mask (non-zero rule):
+    /// one `width`-byte row every `pitch` bytes of `dst` (top-down).
     fn write_mask(&self, dst: &mut [u8], pitch: usize) {
-        for row in 0..self.height {
-            let mut acc = 0.0f32;
-            let cells = &self.cells[row * self.stride..row * self.stride + self.width];
-            let Some(out) = dst.get_mut(row * pitch..row * pitch + self.width) else {
+        if self.width == 0 {
+            return;
+        }
+        for (cells, out) in self.cells.chunks_exact(self.stride).zip(dst.chunks_mut(pitch)) {
+            let Some(out) = out.get_mut(..self.width) else {
                 return;
             };
-            for (cell, px) in cells.iter().zip(out.iter_mut()) {
+            let mut acc = 0.0f32;
+            let mut value = 0u8;
+            let (blocks, tail) = cells[..self.width].as_chunks::<4>();
+            let (out_blocks, out_tail) = out.as_chunks_mut::<4>();
+            for (block, px) in blocks.iter().zip(out_blocks) {
+                // Most of a mask is background or interior, where no edge touches the cells and
+                // the coverage simply repeats: skip the four dependent additions.
+                if all_zero(block) {
+                    *px = [value; 4];
+                    continue;
+                }
+                for (cell, px) in block.iter().zip(px) {
+                    acc += *cell;
+                    value = coverage(acc);
+                    *px = value;
+                }
+            }
+            for (cell, px) in tail.iter().zip(out_tail) {
                 acc += *cell;
-                let cov = acc.abs().min(1.0);
-                *px = (cov * 255.0 + 0.5) as u8;
+                *px = coverage(acc);
             }
         }
+    }
+}
+
+/// Whether the four cells are +0.0: no edge crossed them (or their contributions cancelled).
+#[inline(always)]
+fn all_zero(cells: &[f32; 4]) -> bool {
+    cells.iter().fold(0, |bits, c| bits | c.to_bits()) == 0
+}
+
+/// Non-zero winding coverage of an accumulated area: `min(|area|, 1) * 255` rounded to nearest.
+#[inline(always)]
+fn coverage(area: f32) -> u8 {
+    // At most 255.5: `trunc_index` range holds.
+    trunc_index(min(area.abs(), 1.0) * 255.0 + 0.5) as u8
+}
+
+/// `minss` / `maxss`: operands are never NaN here, so the NaN handling of `f32::min` and
+/// `f32::max` (several extra instructions each) is not needed.
+#[inline(always)]
+fn min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Truncate a finite, non-negative coordinate no larger than the bitmap width.
+#[inline(always)]
+fn trunc_index(x: f32) -> usize {
+    debug_assert!((0.0..=i32::MAX as f32 / 2.0).contains(&x));
+    // SAFETY: callers pass finite values clamped to [0, width], and a bitmap edge is far below
+    // 2^31. The saturating `as` cast costs three extra comparisons on every edge/row crossing.
+    unsafe { x.to_int_unchecked::<i32>() as usize }
+}
+
+/// Largest squared second difference that `n` segments (n = 1..=6) still flatten within
+/// `FLATTEN_TOLERANCE`: the exact `f32` breakpoints of `quad_subdivisions_exact`.
+const QUAD_BREAKPOINTS: [f32; 6] = [
+    f32::from_bits(0x3D6B_EDFE), // 0.0576
+    f32::from_bits(0x3F6B_EDFE), // 0.9216
+    f32::from_bits(0x4095_4C98), // 4.6656
+    f32::from_bits(0x416B_EDFE), // 14.7456
+    f32::from_bits(0x4210_0002), // 36.0
+    f32::from_bits(0x4295_4C98), // 74.6496
+];
+
+/// Segments for a quadratic curve with squared second difference `dd2`.
+#[inline(always)]
+fn quad_subdivisions(dd2: f32) -> usize {
+    if dd2 <= QUAD_BREAKPOINTS[5] {
+        // Text sizes: a table lookup instead of two square roots and a division.
+        1 + QUAD_BREAKPOINTS[..5].iter().map(|&b| usize::from(dd2 > b)).sum::<usize>()
+    } else {
+        quad_subdivisions_exact(dd2)
+    }
+}
+
+fn quad_subdivisions_exact(dd2: f32) -> usize {
+    subdivisions((dd2.sqrt() / (8.0 * FLATTEN_TOLERANCE)).sqrt())
+}
+
+/// `ceil(n)` limited to `1..=MAX_CURVE_SUBDIVISIONS`.
+#[inline(always)]
+fn subdivisions(n: f32) -> usize {
+    (ceil_nonneg(n.min(MAX_CURVE_SUBDIVISIONS as f32)) as usize).max(1)
+}
+
+/// Streaming rasterizer: path operations go straight into the accumulation buffer, without an
+/// intermediate segment list. Open contours are closed implicitly (non-zero fill semantics of
+/// FreeType and CoreGraphics).
+pub struct PathRasterizer {
+    acc: Accumulator,
+    curr: Point,
+    start: Point,
+    open: bool,
+}
+
+impl PathRasterizer {
+    /// Rasterizer for a `width` x `height` mask using `cells` as recyclable scratch: the glyph
+    /// cache hot path allocates nothing.
+    pub fn new(width: usize, height: usize, cells: Vec<f32>) -> Self {
+        Self {
+            acc: Accumulator::with_cells(width, height, cells),
+            curr: Point::default(),
+            start: Point::default(),
+            open: false,
+        }
+    }
+
+    #[inline]
+    pub fn move_to(&mut self, p: Point) {
+        if self.open {
+            self.acc.line(self.curr, self.start);
+        }
+        self.curr = p;
+        self.start = p;
+        self.open = true;
+    }
+
+    #[inline]
+    pub fn line_to(&mut self, p: Point) {
+        self.acc.line(self.curr, p);
+        self.curr = p;
+    }
+
+    #[inline]
+    pub fn quad_to(&mut self, c: Point, p: Point) {
+        self.acc.quad(self.curr, c, p);
+        self.curr = p;
+    }
+
+    #[inline]
+    pub fn cubic_to(&mut self, c1: Point, c2: Point, p: Point) {
+        self.acc.cubic(self.curr, c1, c2, p);
+        self.curr = p;
+    }
+
+    #[inline]
+    pub fn close(&mut self) {
+        self.acc.line(self.curr, self.start);
+        self.curr = self.start;
+        self.open = false;
+    }
+
+    /// Write the coverage mask into `dst` (rows of `width` bytes every `pitch` bytes).
+    pub fn write_mask(&mut self, dst: &mut [u8], pitch: usize) {
+        if self.open {
+            self.close();
+        }
+        self.acc.write_mask(dst, pitch.max(self.acc.width));
+    }
+
+    /// Give the scratch buffer back for the next glyph.
+    pub fn into_cells(self) -> Vec<f32> {
+        self.acc.cells
     }
 }
 
@@ -280,69 +452,26 @@ impl QuartzRasterizer {
     /// Open contours are closed implicitly, matching the non-zero fill semantics of FreeType
     /// and CoreGraphics.
     pub fn rasterize(&self, outline: &GlyphOutline) -> RasterBitmap {
-        let acc = self.accumulate(outline, Accumulator::new(self.width, self.height));
+        let shift = |p: &Point| Point::new(p.x + self.subpixel_offset_x, p.y + self.subpixel_offset_y);
+        let mut raster = PathRasterizer::new(self.width, self.height, Vec::new());
+        for seg in &outline.segments {
+            match seg {
+                PathSegment::MoveTo(p) => raster.move_to(shift(p)),
+                PathSegment::LineTo(p) => raster.line_to(shift(p)),
+                PathSegment::QuadTo(c, p) => raster.quad_to(shift(c), shift(p)),
+                PathSegment::CubicTo(c1, c2, p) => raster.cubic_to(shift(c1), shift(c2), shift(p)),
+                PathSegment::Close => raster.close(),
+            }
+        }
+        let mut buffer = vec![0u8; self.width * self.height];
+        raster.write_mask(&mut buffer, self.width);
         RasterBitmap {
             width: self.width,
             height: self.height,
             left: 0,
             top: 0,
-            buffer: acc.into_mask(),
+            buffer,
         }
-    }
-
-    /// Rasterize straight into `dst` (rows of `width` coverage bytes every `pitch` bytes), using
-    /// `cells` as recyclable accumulation scratch: the glyph cache hot path allocates nothing.
-    pub fn rasterize_into(&self, outline: &GlyphOutline, cells: &mut Vec<f32>, dst: &mut [u8], pitch: usize) {
-        let acc = self.accumulate(outline, Accumulator::with_cells(self.width, self.height, std::mem::take(cells)));
-        acc.write_mask(dst, pitch.max(self.width));
-        *cells = acc.cells;
-    }
-
-    fn accumulate(&self, outline: &GlyphOutline, mut acc: Accumulator) -> Accumulator {
-        let ox = self.subpixel_offset_x;
-        let oy = self.subpixel_offset_y;
-        let shift = |p: &Point| Point::new(p.x + ox, p.y + oy);
-
-        let mut curr = Point::default();
-        let mut start = Point::default();
-        let mut open = false;
-
-        for seg in &outline.segments {
-            match seg {
-                PathSegment::MoveTo(p) => {
-                    if open {
-                        acc.line(curr, start);
-                    }
-                    curr = shift(p);
-                    start = curr;
-                    open = true;
-                }
-                PathSegment::LineTo(p) => {
-                    let next = shift(p);
-                    acc.line(curr, next);
-                    curr = next;
-                }
-                PathSegment::QuadTo(c, to) => {
-                    let end = shift(to);
-                    acc.quad(curr, shift(c), end);
-                    curr = end;
-                }
-                PathSegment::CubicTo(c1, c2, to) => {
-                    let end = shift(to);
-                    acc.cubic(curr, shift(c1), shift(c2), end);
-                    curr = end;
-                }
-                PathSegment::Close => {
-                    acc.line(curr, start);
-                    curr = start;
-                    open = false;
-                }
-            }
-        }
-        if open {
-            acc.line(curr, start);
-        }
-        acc
     }
 }
 
@@ -432,6 +561,21 @@ mod tests {
         assert_eq!(bmp.buffer[2 * 8 + 2], 255);
         assert_eq!(bmp.buffer[6 * 8 + 6], 255);
         assert_eq!(bmp.buffer[2 * 8 + 6], 0);
+    }
+
+    #[test]
+    fn test_quad_breakpoints_match_square_roots() {
+        for b in QUAD_BREAKPOINTS {
+            for bits in b.to_bits() - 2000..b.to_bits() + 2000 {
+                let dd2 = f32::from_bits(bits);
+                assert_eq!(quad_subdivisions(dd2), quad_subdivisions_exact(dd2), "{dd2}");
+            }
+        }
+        let mut dd2 = 0.0f32;
+        while dd2 < 100.0 {
+            assert_eq!(quad_subdivisions(dd2), quad_subdivisions_exact(dd2), "{dd2}");
+            dd2 += 0.0007;
+        }
     }
 
     #[test]

@@ -70,9 +70,10 @@ La ruta de produccion del shim reproduce `CGContextSetFontDilation`: antes de ra
 La funcion heredada [dilate_mask](../../crates/honey-core/src/dilation.rs#L73-L147) (kernel de 8 vecinos sobre la cobertura) se conserva solo para `honey-bench` y la exportacion `honey_dilate_mask`.
 
 ### 2.3 `rasterizer.rs`: Cobertura de Area Analitica Exacta
-Implementa [QuartzRasterizer](../../crates/honey-core/src/rasterizer.rs#L89-L94):
+Implementa [QuartzRasterizer](../../crates/honey-core/src/rasterizer.rs#L91):
 - Descompone curvas cuadraticas y cubicas de Bezier en lineas rectas mediante subdivision adaptativa con tolerancia de 0.03 px.
-- Acumula area con signo por celda ([Accumulator](../../crates/honey-core/src/rasterizer.rs#L98)), sin supermuestreo por sub-scanlines: la cobertura de cada pixel es exacta para el contorno poligonal.
+- Acumula area con signo por celda ([Accumulator](../../crates/honey-core/src/rasterizer.rs#L100)), sin supermuestreo por sub-scanlines: la cobertura de cada pixel es exacta para el contorno poligonal.
+- El shim acumula el contorno en streaming con [PathRasterizer](../../crates/honey-core/src/rasterizer.rs#L365), sin lista intermedia de segmentos ni asignaciones por glifo.
 - Aplica la regla de relleno no-cero (*Non-Zero Winding*), correcta para contornos solapados de fuentes variables.
 
 ---

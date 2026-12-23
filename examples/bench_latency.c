@@ -157,7 +157,7 @@ static double b_kerning(Eng *e, const char *font) {
 
 static double b_load(Eng *e, const char *font, FT_Int32 flags, int render, double px) {
     unsigned cp[256];
-    int n = codepoints(cp, 256), iters = 100;
+    int n = codepoints(cp, 256), iters = 40;
     FT_Face f = open_sized(e, font, px);
     if (!f) return -1;
     FT_UInt g[256];
@@ -198,7 +198,13 @@ static void row(Eng *ref, Eng *hon, const char *label, bench_fn fn, const char *
     /* warm-up (page cache, lazy symbol binding) */
     fn(ref, font);
     fn(hon, font);
+    /* Best of several alternating runs: scheduler noise only ever adds time. */
     double r = fn(ref, font), h = fn(hon, font);
+    for (int i = 1; i < 7; i++) {
+        double a = fn(ref, font), b = fn(hon, font);
+        if (a < r) r = a;
+        if (b < h) h = b;
+    }
     if (r < 0 || h < 0) {
         printf("  %-34s (no disponible)\n", label);
         return;

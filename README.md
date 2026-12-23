@@ -50,6 +50,7 @@ Sustituir de raiz el paradigma tradicional de renderizado (FreeType y ClearType)
   - `examples/pango_specimen.c`: la misma pagina a traves de Pango y Cairo (`cairo-ft`), la ruta de GTK 4, libadwaita y GNOME Shell. Acepta `HONEY_SPECIMEN_FAMILY`.
   - `examples/quartz_ink_probe.c`: matriz de pixeles de un glifo en la notacion de quartzFree y energia de tinta, para calibrar la dilatacion de Quartz.
   - `examples/bench_latency.c`: latencia por llamada (abrir cara, indice, avance, kerning, carga y renderizado) de FreeType y Honey en el mismo proceso, con la razon entre ambos.
+  - `examples/render_hash.c`: hash por fuente de todo lo que dibuja Honey; comparar la salida de dos compilaciones demuestra que una optimizacion no cambia ningun pixel.
 - `scripts/vm-testbed.sh`: banco de pruebas aislado en VirtualBox (Fedora con KDE Plasma 6 o GNOME, Wayland) para validar sin tocar el sistema anfitrion. `HONEY_VM_DESKTOP=gnome` selecciona la VM de GNOME.
 
 ---
@@ -72,7 +73,8 @@ ln -sf libhoney_shim.so target/release/libfreetype.so.6
 gcc -I/usr/include/freetype2 -Ltarget/release -lhoney_shim examples/test_comprehensive_abi.c -o /tmp/test_abi
 LD_LIBRARY_PATH=target/release /tmp/test_abi
 
-# Paridad diferencial contra la FreeType real del sistema
+# Paridad diferencial contra la FreeType real del sistema (sin propiedades que alteren la referencia)
+unset FREETYPE_PROPERTIES
 gcc -O2 -I/usr/include/freetype2 examples/test_differential_parity.c -o /tmp/test_parity -ldl -lm
 /tmp/test_parity target/release/libhoney_shim.so
 ```
