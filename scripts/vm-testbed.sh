@@ -15,7 +15,8 @@
 #
 # Environment: HONEY_VM_DESKTOP (kde or gnome, default kde), HONEY_VM_DIR (default ~/honey-vm),
 #              HONEY_VM_NAME (default honey-$DESKTOP), FEDORA_RELEASE (default 44),
-#              HONEY_VM_PORT (default 2522 for kde, 2523 for gnome).
+#              HONEY_VM_PORT (default 2522 for kde, 2523 for gnome), HONEY_VM_MEMORY (MB,
+#              default 6144) and HONEY_VM_CPUS (default 4), both read by create.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,6 +30,8 @@ esac
 VM_NAME="${HONEY_VM_NAME:-honey-$DESKTOP}"
 RELEASE="${FEDORA_RELEASE:-44}"
 PORT="${HONEY_VM_PORT:-$DEFAULT_PORT}"
+MEMORY="${HONEY_VM_MEMORY:-6144}"
+CPUS="${HONEY_VM_CPUS:-4}"
 MIRROR="https://dl.fedoraproject.org/pub/fedora/linux/releases/$RELEASE/Cloud/x86_64/images"
 KEYS="https://raw.githubusercontent.com/hashicorp/vagrant/main/keys"
 
@@ -66,7 +69,7 @@ cmd_create() {
     tar xf "$VM_DIR/dl/$box" -C "$VM_DIR/box"
 
     VBoxManage import "$VM_DIR/box/box.ovf" --vsys 0 --vmname "$VM_NAME" \
-        --basefolder "$VM_DIR/vms" --memory 6144 --cpus 4
+        --basefolder "$VM_DIR/vms" --memory "$MEMORY" --cpus "$CPUS"
     VBoxManage modifyvm "$VM_NAME" --graphicscontroller vmsvga --vram 128 --nic1 nat \
         --natpf1 "ssh,tcp,127.0.0.1,$PORT,,22" --audio-enabled off --clipboard-mode disabled \
         --drag-and-drop disabled --usb-ohci off --usb-ehci off --usb-xhci off
@@ -225,5 +228,5 @@ case "${1:-}" in
     symbols) cmd_symbols ;;
     shot) shift; cmd_shot "$@" ;;
     ssh) shift; vssh "$@" ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
