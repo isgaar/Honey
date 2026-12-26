@@ -7,6 +7,7 @@ pub mod dilation;
 pub mod fastmath;
 pub mod font;
 pub mod postscript;
+pub mod predilate;
 pub mod gamma;
 pub mod rasterizer;
 pub mod ttglyf;

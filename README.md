@@ -108,6 +108,16 @@ LD_PRELOAD=$PWD/target/release/libhoney_shim.so zen-browser
 LD_PRELOAD=$PWD/target/release/libhoney_shim.so firefox
 ```
 
+### Aplicaciones con Motor de Fuentes Propio
+Chromium, Electron, Zed y las aplicaciones Flatpak no cargan la FreeType del sistema. Requiere haber compilado el workspace; no usa `sudo`:
+
+```bash
+./bin/honey apps apply                       # Chromium/Electron, Zed y Krita (Flatpak)
+./bin/honey apps apply flatpak org.gimp.GIMP # otra aplicacion Flatpak
+./bin/honey apps status
+./bin/honey apps reset
+```
+
 ### Integracion en Sistema (Fedora / Arch / Ubuntu)
 El CLI `honey` gestiona el reemplazo de `libfreetype.so.6`, protegiendo la sesion grafica mediante verificacion en vivo y etiquetado automatico de SELinux:
 

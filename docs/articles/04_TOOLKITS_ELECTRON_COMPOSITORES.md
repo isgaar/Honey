@@ -76,7 +76,9 @@ En GNU/Linux y Wayland, el equivalente abierto a esta arquitectura es el protoco
 +---------------------------------------------------------------------------------------+
 ```
 
-Al sustituir `libfreetype.so.6` con [crates/honey-shim](../../crates/honey-shim), adoptan la rasterizacion y dilatacion de Quartz las aplicaciones que enlazan la FreeType del sistema (Qt, GTK, Firefox, Zen). Los binarios de Chromium que incluyen su propio motor de fuentes no la usan para el texto de las paginas: en Brave sobre Fedora 45, el ejecutable no depende de `libfreetype.so.6` y contiene Fontations y FreeType; Honey solo entra en el proceso a traves de otras bibliotecas. Las aplicaciones Electron deben comprobarse caso por caso.
+Al sustituir `libfreetype.so.6` con [crates/honey-shim](../../crates/honey-shim), adoptan la rasterizacion y dilatacion de Quartz las aplicaciones que enlazan la FreeType del sistema (Qt, GTK, Firefox, Zen). Los binarios de Chromium que incluyen su propio motor de fuentes no la usan para el texto de las paginas: en Brave sobre Fedora 45, el ejecutable no depende de `libfreetype.so.6` y contiene Fontations y FreeType; Honey solo entra en el proceso a traves de otras bibliotecas. VSCodium y Antigravity se comportan igual.
+
+Para esos programas, `honey apps apply chromium` instala copias de las fuentes con la dilatacion ya incorporada en el contorno ([predilate.rs](../../crates/honey-core/src/predilate.rs)). Es equivalente porque la dilatacion de Quartz es proporcional al tamano de fuente: un desplazamiento fijo en unidades de diseno produce el mismo contorno a cualquier tamano, salvo el tope de 0.3 px del texto grande. Las fuentes web no pasan por fontconfig y conservan el trazo de Chromium.
 
 ---
 
