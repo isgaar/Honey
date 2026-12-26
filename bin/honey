@@ -66,6 +66,7 @@ CHROMIUM_FLAGS="$CONFIG_HOME/chromium-flags.conf"
 BRAVE_FLAGS="$CONFIG_HOME/brave-flags.conf"
 
 LOCAL_APPLICATIONS_DIR="$DATA_HOME/applications"
+FLATPAK_OVERRIDES="$DATA_HOME/flatpak/overrides"
 HONEY_ELECTRON_FLAGS=(--disable-lcd-text --font-render-hinting=none --enable-font-antialiasing --force-color-profile=srgb)
 
 green='\033[0;32m'
@@ -799,6 +800,7 @@ cleanup_legacy_codium_launchers() {
 
 apply_flatpak_config() {
     if command_exists flatpak; then
+        remember_original "$FLATPAK_OVERRIDES/global" "flatpak-global-overrides"
         flatpak override --user \
             --filesystem=xdg-config/fontconfig:ro \
             --filesystem=xdg-data/fonts:ro \
@@ -811,10 +813,40 @@ apply_flatpak_config() {
     fi
 }
 
+# Retira del override global solo lo que anade apply_flatpak_config. Los permisos
+# del usuario se conservan, incluidos los que ya existian antes de Honey.
 reset_flatpak_config() {
-    if command_exists flatpak; then
-        flatpak override --user --reset >/dev/null 2>&1 || true
+    local file="$FLATPAK_OVERRIDES/global" original="$ORIGINAL_DIR/flatpak-global-overrides" tmp
+    if [[ -f "$file" ]] && grep -q '^HONEY_ACTIVE=' "$file"; then
+        [[ -f "$original" ]] || original=/dev/null
+        tmp="$(mktemp "$STATE_DIR/honey-flatpak.XXXXXX")"
+        awk -v original="$original" '
+            BEGIN {
+                while ((getline line < original) > 0) {
+                    if (line ~ /^FREETYPE_PROPERTIES=/) previous = line
+                    if (sub(/^filesystems=/, "", line)) {
+                        n = split(line, items, ";")
+                        for (i = 1; i <= n; i++) keep[items[i]] = 1
+                    }
+                }
+                honey["xdg-config/fontconfig:ro"]; honey["xdg-data/fonts:ro"]; honey["~/.local/share/fonts:ro"]
+            }
+            /^HONEY_(ACTIVE|FONTCONFIG)=/ { next }
+            /^FREETYPE_PROPERTIES=/ { if (previous != "") print previous; next }
+            sub(/^filesystems=/, "") {
+                n = split($0, items, ";"); out = ""
+                for (i = 1; i <= n; i++)
+                    if (items[i] != "" && (!(items[i] in honey) || (items[i] in keep))) out = out items[i] ";"
+                if (out != "") print "filesystems=" out
+                next
+            }
+            { print }
+        ' "$file" > "$tmp"
+        if grep -qE '^[^[:space:]\[]' "$tmp"; then cat "$tmp" > "$file"; else rm -f "$file"; fi
+        rm -f "$tmp"
+        ok "Flatpak: retirados los ajustes globales de Honey"
     fi
+    rm -f "$ORIGINAL_DIR/flatpak-global-overrides" "$ORIGINAL_DIR/flatpak-global-overrides.missing"
 }
 
 apply_compatibility() {

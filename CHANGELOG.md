@@ -4,6 +4,7 @@
 
 Validacion en KDE Plasma 6.8 (Wayland, Qt 6.11) sobre Fedora 44 en una maquina virtual aislada, con Honey instalado como `libfreetype.so.6` de todo el sistema (KWin, plasmashell, Dolphin, Kate, Konsole, Firefox).
 
+- Corregido `honey reset`: ejecutaba `flatpak override --user --reset` y borraba todos los permisos globales de Flatpak del usuario. Ahora retira solo los que anade Honey.
 - Rasterizador de `honey-core` reescrito: cobertura de area analitica exacta por acumulacion de area con signo (sin supermuestreo de 8 lineas), subdivision adaptativa de curvas Bezier con tolerancia de 0.03 px y sin asignaciones de memoria por scanline. Regla de relleno non-zero correcta para contornos solapados de fuentes variables.
 - `FT_Render_Glyph`, `FT_Glyph_To_Bitmap` y `FT_Outline_Get_Bitmap` rasterizan ahora el `FT_Outline` real del cliente: se respetan `FT_Outline_Translate` (posicionamiento subpixel de Qt/Cairo, reglas 2 y 7 de Quartz), `FT_Outline_Transform`, `FT_Set_Transform` y el emboldening. Antes se re-rasterizaba desde el archivo y se perdia el desplazamiento.
 - Modos `FT_RENDER_MODE_LCD` y `LCD_V`: se respeta el formato binario que exige la ABI (3 muestras por pixel) con cobertura R=G=B. Corrige el texto ilegible de todas las aplicaciones Qt en sesiones Plasma, cuyo valor por defecto es `XftSubPixel=rgb`, sin introducir franjas cromaticas.
