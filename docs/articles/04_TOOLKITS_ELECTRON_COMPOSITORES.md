@@ -80,6 +80,10 @@ Al sustituir `libfreetype.so.6` con [crates/honey-shim](../../crates/honey-shim)
 
 Para esos programas, `honey apps apply chromium` instala copias de las fuentes con la dilatacion ya incorporada en el contorno ([predilate.rs](../../crates/honey-core/src/predilate.rs)). Es equivalente porque la dilatacion de Quartz es proporcional al tamano de fuente: un desplazamiento fijo en unidades de diseno produce el mismo contorno a cualquier tamano, salvo el tope de 0.3 px del texto grande. Las fuentes web no pasan por fontconfig y conservan el trazo de Chromium.
 
+Los editores de codigo reciben copias aparte (familias `Honey Editor`). macOS dilata mas el texto claro sobre fondo oscuro, y una copia de la fuente no puede conocer el color con el que se dibujara; en un editor con tema oscuro si se sabe de antemano. La interfaz usa 1.5 veces la dilatacion general y las fuentes monoespaciadas 2 veces. Con un tema claro el resultado es mas grueso que en macOS.
+
+Zed no consulta fontconfig para sustituir familias, asi que `honey apps apply zed` nombra esas copias en su `settings.json`. KDE, GTK y las aplicaciones Flatpak pasan por el motor: con `HONEY_LIGHT_TEXT=1` (`honey apps apply desktop`) aplica la misma proporcion al dibujar, salvo en los programas de `DOCUMENT_PROGRAMS` ([lib.rs](../../crates/honey-shim/src/lib.rs)), cuyo contenido es sobre todo texto oscuro en pagina clara. La variable se lee al arrancar cada programa: no sigue los cambios entre tema claro y oscuro.
+
 ---
 
 ## 3. El Efecto Real de la Propiedad CSS `-webkit-font-smoothing`

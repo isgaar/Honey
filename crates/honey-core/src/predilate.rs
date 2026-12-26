@@ -9,10 +9,37 @@
 //! Advances, kerning and vertical metrics are untouched. Hinting programs are dropped because they
 //! refer to the original coordinates.
 
-use crate::dilation::QUARTZ_FONT_DILATION_PER_EM;
+use crate::dilation::{
+    QUARTZ_FONT_DILATION_PER_EM, QUARTZ_LIGHT_CODE_DILATION_PER_EM, QUARTZ_LIGHT_TEXT_DILATION_PER_EM,
+};
 
-/// Appended to the family names so the copy never shadows the original font.
-pub const FAMILY_SUFFIX: &str = " Honey";
+/// What the copy is meant for. Each one gets its own family names, so the copies never shadow the
+/// original font nor each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Any background: the dilation Honey applies at render time.
+    General,
+    /// Programs that are mostly light text on dark, such as code editors.
+    LightText,
+}
+
+impl Target {
+    fn per_em(self, monospaced: bool) -> f64 {
+        match self {
+            Target::General => QUARTZ_FONT_DILATION_PER_EM as f64,
+            Target::LightText if monospaced => QUARTZ_LIGHT_CODE_DILATION_PER_EM as f64,
+            Target::LightText => QUARTZ_LIGHT_TEXT_DILATION_PER_EM as f64,
+        }
+    }
+
+    /// Suffixes for the family and PostScript names.
+    fn suffixes(self) -> (&'static str, &'static str) {
+        match self {
+            Target::General => (" Honey", "-Honey"),
+            Target::LightText => (" Honey Editor", "-HoneyEditor"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredilateError {
@@ -185,8 +212,9 @@ fn rewrite_simple(g: &[u8], contours: usize, d: f64, out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-/// `name` table with `FAMILY_SUFFIX` on every family, full and PostScript name.
-fn rename(name: &[u8]) -> Result<Vec<u8>> {
+/// `name` table with the suffixes of `target` on every family, full and PostScript name.
+fn rename(name: &[u8], target: Target) -> Result<Vec<u8>> {
+    let (family, postscript) = target.suffixes();
     let count = u16_at(name, 2)? as usize;
     let storage = u16_at(name, 4)? as usize;
     let mut records = Vec::new();
@@ -198,8 +226,8 @@ fn rename(name: &[u8]) -> Result<Vec<u8>> {
         let (len, at) = (u16_at(name, o + 8)? as usize, storage + u16_at(name, o + 10)? as usize);
         let mut text = name.get(at..at + len).ok_or(Malformed)?.to_vec();
         let suffix = match id {
-            1 | 3 | 4 | 16 | 21 => FAMILY_SUFFIX,
-            6 | 25 => "-Honey",
+            1 | 3 | 4 | 16 | 21 => family,
+            6 | 25 => postscript,
             _ => "",
         };
         for b in suffix.bytes() {
@@ -230,9 +258,17 @@ fn checksum(d: &[u8]) -> u32 {
     })
 }
 
+/// Whether "i" and "m" advance the same. `post.isFixedPitch` is not reliable: Noto Sans Mono leaves
+/// it at 0.
+fn is_monospaced(font: &[u8]) -> bool {
+    let Ok(face) = ttf_parser::Face::parse(font, 0) else { return false };
+    let advance = |c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g));
+    advance('i').is_some() && advance('i') == advance('m')
+}
+
 /// Copy of a static TrueType font with the Quartz dilation built into its outlines and
-/// `FAMILY_SUFFIX` appended to its names.
-pub fn predilate(font: &[u8]) -> Result<Vec<u8>> {
+/// the suffix of `target` appended to its names.
+pub fn predilate(font: &[u8], target: Target) -> Result<Vec<u8>> {
     if !matches!(u32_at(font, 0)?, 0x0001_0000 | 0x7472_7565) {
         return Err(Unsupported);
     }
@@ -257,7 +293,7 @@ pub fn predilate(font: &[u8]) -> Result<Vec<u8>> {
         return Err(Unsupported);
     };
 
-    let d = u16_at(&tables[head].1, 18)? as f64 * QUARTZ_FONT_DILATION_PER_EM as f64;
+    let d = u16_at(&tables[head].1, 18)? as f64 * target.per_em(is_monospaced(font));
     let grow = d.round() as i32;
     let long_loca = i16_at(&tables[head].1, 50)? != 0;
     let glyphs = u16_at(&tables[maxp].1, 4)? as usize;
@@ -292,7 +328,7 @@ pub fn predilate(font: &[u8]) -> Result<Vec<u8>> {
     }
     new_loca.extend((new_glyf.len() as u32).to_be_bytes());
 
-    let renamed = rename(&tables[name].1)?;
+    let renamed = rename(&tables[name].1, target)?;
     let h = &mut tables[head].1;
     for (o, delta) in [(36, -grow), (38, -grow), (40, grow), (42, grow)] {
         shift_i16(h, o, delta)?;
@@ -351,9 +387,9 @@ mod tests {
 
     #[test]
     fn rejects_what_it_cannot_rewrite() {
-        assert_eq!(predilate(b"OTTO\0\0"), Err(Unsupported));
-        assert_eq!(predilate(b"ttcf\0\0"), Err(Unsupported));
-        assert_eq!(predilate(&[0, 1, 0, 0]), Err(Malformed));
+        assert_eq!(predilate(b"OTTO\0\0", Target::General), Err(Unsupported));
+        assert_eq!(predilate(b"ttcf\0\0", Target::General), Err(Unsupported));
+        assert_eq!(predilate(&[0, 1, 0, 0], Target::General), Err(Malformed));
     }
 
     #[test]
@@ -363,10 +399,22 @@ mod tests {
             "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ];
+        let mono = "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf";
+        if let Ok(data) = std::fs::read(mono) {
+            assert!(is_monospaced(&data));
+            check_copy(&data, Target::LightText);
+        }
         let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else { return };
-        let out = predilate(&data).expect("fuente TrueType estatica");
-        let (a, b) = (ttf_parser::Face::parse(&data, 0).unwrap(), ttf_parser::Face::parse(&out, 0).unwrap());
-        let grow = (a.units_per_em() as f32 * QUARTZ_FONT_DILATION_PER_EM).round() as i32;
+        assert!(!is_monospaced(&data));
+        for target in [Target::General, Target::LightText] {
+            check_copy(&data, target);
+        }
+    }
+
+    fn check_copy(data: &[u8], target: Target) {
+        let out = predilate(data, target).expect("fuente TrueType estatica");
+        let (a, b) = (ttf_parser::Face::parse(data, 0).unwrap(), ttf_parser::Face::parse(&out, 0).unwrap());
+        let grow = (a.units_per_em() as f64 * target.per_em(is_monospaced(data))).round() as i32;
         assert_eq!(a.number_of_glyphs(), b.number_of_glyphs());
         for g in (0..a.number_of_glyphs()).map(ttf_parser::GlyphId) {
             assert_eq!(a.glyph_hor_advance(g), b.glyph_hor_advance(g));

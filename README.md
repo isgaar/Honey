@@ -112,7 +112,7 @@ LD_PRELOAD=$PWD/target/release/libhoney_shim.so firefox
 Chromium, Electron, Zed y las aplicaciones Flatpak no cargan la FreeType del sistema. Requiere haber compilado el workspace; no usa `sudo`:
 
 ```bash
-./bin/honey apps apply                       # Chromium/Electron, Zed y Krita (Flatpak)
+./bin/honey apps apply                       # Chromium/Electron, Zed, escritorio oscuro y Krita (Flatpak)
 ./bin/honey apps apply flatpak org.gimp.GIMP # otra aplicacion Flatpak
 ./bin/honey apps status
 ./bin/honey apps reset

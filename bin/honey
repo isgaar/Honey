@@ -92,8 +92,9 @@ Uso:
   honey launch-codium [RUTA] Abre Codium con el render macOS de Honey
   honey launch-code [RUTA] Abre VS Code con el render macOS de Honey
   honey launch-cursor [RUTA] Abre Cursor con el render macOS de Honey
-  honey apps [apply|reset|status] [chromium|zed|flatpak [APP...]]
+  honey apps [apply|reset|status] [chromium|zed|desktop|flatpak [APP...]]
                        Lleva Honey a programas con motor de fuentes propio (Chromium, Electron, Zed, Flatpak)
+                       y ajusta el escritorio oscuro (desktop)
   honey profile set [gnome|kde]  Activa perfil especializado de escritorio (GNOME/KDE)
   honey profile status           Muestra el perfil activo y parametros de escritorio
   honey status         Muestra estado y muestras de fontconfig
@@ -1429,9 +1430,14 @@ status_desktop_profile() {
 #   flatpak   Usan la FreeType de su runtime. Se antepone Honey con LD_LIBRARY_PATH.
 CHROMIUM_FONTS_DIR="$DATA_HOME/fonts/honey-chromium"
 CHROMIUM_FONTS_CONF="$FONTCONFIG_DIR/30-honey-chromium.conf"
-CHROMIUM_PROGRAMS=(brave chrome chromium chromium-browser vivaldi-bin msedge electron codium code code-oss
-    cursor antigravity antigravity-ide podman-desktop obsidian slack Discord discord element-desktop)
-CHROMIUM_FAMILIES=("Inter" "Inter Display" "JetBrains Mono" "JetBrains Mono NL" "Noto Sans" "Noto Sans Mono" "Liberation Sans")
+CHROMIUM_PROGRAMS=(brave chrome chromium chromium-browser vivaldi-bin msedge electron
+    podman-desktop obsidian slack Discord discord element-desktop)
+# Editores: casi todo es texto claro sobre fondo oscuro, que macOS dilata mas. Su
+# fuente de codigo por defecto pasa a ser Menlo o DejaVu Sans Mono (mismo origen).
+EDITOR_PROGRAMS=(codium code code-oss cursor antigravity antigravity-ide)
+EDITOR_MONOSPACE=("Menlo" "DejaVu Sans Mono")
+CHROMIUM_FAMILIES=("Inter" "Inter Display" "JetBrains Mono" "JetBrains Mono NL" "Noto Sans" "Noto Sans Mono"
+    "Liberation Sans" "${EDITOR_MONOSPACE[@]}")
 ZED_SETTINGS="$CONFIG_HOME/zed/settings.json"
 FLATPAK_LIB_DIR="$DATA_HOME/honey/flatpak"
 
@@ -1444,15 +1450,15 @@ honey_library() {
 }
 
 # Reglas de fontconfig. <test> admite un solo valor, asi que primero se marca el
-# patron con la propiedad propia "honeychromium" y despues se cambia la familia.
+# patron con una propiedad propia ($1) y despues se cambia la familia.
 chromium_program_rule() {
-    printf '  <match target="pattern"><test name="prgname"><string>%s</string></test><edit name="honeychromium" mode="assign"><bool>true</bool></edit></match>\n' "$1"
+    printf '  <match target="pattern"><test name="prgname"><string>%s</string></test><edit name="%s" mode="assign"><bool>true</bool></edit></match>\n' "$2" "$1"
 }
 
 chromium_family_rule() {
-    printf '  <match target="pattern">\n    <test name="honeychromium"><bool>true</bool></test>\n'
-    printf '    <test name="family" qual="first"><string>%s</string></test>\n' "$1"
-    printf '    <edit name="family" mode="assign" binding="same"><string>%s Honey</string></edit>\n  </match>\n' "$2"
+    printf '  <match target="pattern">\n    <test name="%s"><bool>true</bool></test>\n' "$1"
+    printf '    <test name="family" qual="first"><string>%s</string></test>\n' "$2"
+    printf '    <edit name="family" mode="assign" binding="same"><string>%s</string></edit>\n  </match>\n' "$3"
 }
 
 apply_chromium_fonts() {
@@ -1472,7 +1478,7 @@ apply_chromium_fonts() {
     done
     ((${#files[@]})) || { warn "Ninguna fuente TrueType estatica conocida instalada"; return 1; }
 
-    local pairs=()
+    local pairs=() code_font=""
     for family in "${ready[@]}"; do pairs+=("$family=$family"); done
     for alias in sans-serif monospace system-ui Arial Helvetica; do
         target="$(fc-match --format '%{family[0]}' "$alias")"
@@ -1480,21 +1486,46 @@ apply_chromium_fonts() {
             [[ "$family" == "$target" ]] && pairs+=("$alias=$family")
         done
     done
+    for alias in "${EDITOR_MONOSPACE[@]}"; do
+        for family in "${ready[@]}"; do
+            [[ -z "$code_font" && "$family" == "$alias" ]] && code_font="$family"
+        done
+    done
+    [[ -n "$code_font" ]] || warn "Editores: instala DejaVu Sans Mono para una letra de codigo como la de macOS"
 
-    mkdir -p "$CHROMIUM_FONTS_DIR" "$FONTCONFIG_DIR"
-    count="$("$tool" "$CHROMIUM_FONTS_DIR" "${files[@]}")" || { reset_chromium_fonts quiet; warn "No se genero ninguna fuente"; return 1; }
+    mkdir -p "$CHROMIUM_FONTS_DIR"/{general,editor} "$FONTCONFIG_DIR"
+    if ! count="$("$tool" "$CHROMIUM_FONTS_DIR/general" "${files[@]}")" ||
+        ! "$tool" --light-text "$CHROMIUM_FONTS_DIR/editor" "${files[@]}" >/dev/null; then
+        reset_chromium_fonts quiet
+        warn "No se genero ninguna fuente"
+        return 1
+    fi
     tmp="$(mktemp "$FONTCONFIG_DIR/.honey-chromium.XXXXXX")"
     {
         printf '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
         printf '<!-- %s: fuentes predilatadas solo para Chromium y Electron. -->\n<fontconfig>\n' "$MARKER"
-        for alias in "${CHROMIUM_PROGRAMS[@]}"; do chromium_program_rule "$alias"; done
-        for family in "${pairs[@]}"; do chromium_family_rule "${family%%=*}" "${family#*=}"; done
+        for alias in "${CHROMIUM_PROGRAMS[@]}"; do chromium_program_rule honeychromium "$alias"; done
+        for alias in "${EDITOR_PROGRAMS[@]}"; do chromium_program_rule honeyeditor "$alias"; done
+        [[ -n "$code_font" ]] && chromium_family_rule honeyeditor monospace "$code_font Honey Editor"
+        for family in "${pairs[@]}"; do
+            chromium_family_rule honeychromium "${family%%=*}" "${family#*=} Honey"
+            chromium_family_rule honeyeditor "${family%%=*}" "${family#*=} Honey Editor"
+        done
         printf '</fontconfig>\n'
     } > "$tmp"
     chmod 644 "$tmp"
+    # La cache guarda la fecha en segundos: al recrear la carpeta hay que forzar
+    # tambien la del directorio superior o las copias no aparecen.
+    fc-cache -f "$DATA_HOME/fonts" >/dev/null 2>&1 || true
+    if [[ "$(fc-match --format '%{family[0]}' "${ready[0]} Honey Editor")" != "${ready[0]} Honey Editor" ]]; then
+        rm -f "$tmp"
+        reset_chromium_fonts quiet
+        warn "fontconfig no encuentra las fuentes generadas en $CHROMIUM_FONTS_DIR"
+        return 1
+    fi
     mv -f "$tmp" "$CHROMIUM_FONTS_CONF"
-    fc-cache -f "$CHROMIUM_FONTS_DIR" >/dev/null 2>&1 || true
     ok "Chromium y Electron: $count fuentes predilatadas (${ready[*]})"
+    [[ -z "$code_font" ]] || ok "Editores: codigo en $code_font con dilatacion para texto claro"
 }
 
 reset_chromium_fonts() {
@@ -1503,31 +1534,81 @@ reset_chromium_fonts() {
     fi
     if [[ -d "$CHROMIUM_FONTS_DIR" ]]; then
         rm -rf "$CHROMIUM_FONTS_DIR"
-        fc-cache "$DATA_HOME/fonts" >/dev/null 2>&1 || true
+        fc-cache -f "$DATA_HOME/fonts" >/dev/null 2>&1 || true
     fi
     [[ "${1:-}" == quiet ]] || ok "Chromium y Electron: fuentes originales"
 }
 
 # settings.json admite comentarios: se edita solo la linea de la clave de primer nivel.
+# Zed dibuja con su propio motor y no obedece a fontconfig: hay que nombrar en sus
+# ajustes las copias predilatadas. Lo que anade Honey lleva la marca "// honey"; si ya
+# habia una fuente elegida solo se le agrega el sufijo, y reset quita ambas cosas.
 apply_zed() {
     [[ -f "$ZED_SETTINGS" ]] || { warn "Zed: no existe $ZED_SETTINGS"; return 0; }
-    local tmp
+    local tmp families="" family
+    reset_zed quiet
+    while IFS= read -r family; do families+="${family% Honey Editor}|"; done \
+        < <(fc-list : --format '%{family[0]}\n' | grep ' Honey Editor$' | sort -u)
+    [[ -n "$families" ]] || warn "Zed: faltan las copias de fuentes; ejecuta antes honey apps apply chromium"
     tmp="$(mktemp "$(dirname "$ZED_SETTINGS")/.settings.XXXXXX")"
-    awk -v line='  "text_rendering_mode": "grayscale",' '
-        /^  "text_rendering_mode"[[:space:]]*:/ { next }
+    awk -v families="|$families" '
+        function has(name) { return index(families, "|" name "|") > 0 }
+        function add(key, value) { print "  \"" key "\": \"" value "\", // honey" }
+        NR == FNR {
+            if ($0 ~ /^  "ui_font_family"/) ui = 1
+            if ($0 ~ /^  "buffer_font_family"/) code = 1
+            if ($0 ~ /^  "text_rendering_mode"/) mode = 1
+            next
+        }
+        /^  "text_rendering_mode"[[:space:]]*:/ { print "  // honey-original " $0; add("text_rendering_mode", "grayscale"); next }
+        /^ +"(ui_font_family|buffer_font_family|font_family)"[[:space:]]*:[[:space:]]*"[^"]*"/ {
+            match($0, /:[[:space:]]*"[^"]*"/)
+            name = substr($0, RSTART, RLENGTH); sub(/^:[[:space:]]*"/, "", name); sub(/"$/, "", name)
+            if (has(name)) $0 = substr($0, 1, RSTART + RLENGTH - 2) " Honey Editor" substr($0, RSTART + RLENGTH - 1)
+        }
         { print }
-        !done && /^\{[[:space:]]*$/ { print line; done = 1 }
+        !done && /^\{[[:space:]]*$/ {
+            if (!mode) add("text_rendering_mode", "grayscale")
+            if (!ui && has("Inter")) add("ui_font_family", "Inter Honey Editor")
+            if (!code && has("Menlo")) add("buffer_font_family", "Menlo Honey Editor")
+            else if (!code && has("DejaVu Sans Mono")) add("buffer_font_family", "DejaVu Sans Mono Honey Editor")
+            done = 1
+        }
         END { exit !done }
-    ' "$ZED_SETTINGS" > "$tmp" || { rm -f "$tmp"; warn "Zed: formato inesperado; anade a mano \"text_rendering_mode\": \"grayscale\""; return 1; }
+    ' "$ZED_SETTINGS" "$ZED_SETTINGS" > "$tmp" || { rm -f "$tmp"; warn "Zed: formato inesperado en $ZED_SETTINGS; no se cambia"; return 1; }
     cat "$tmp" > "$ZED_SETTINGS"
     rm -f "$tmp"
-    ok "Zed: texto en escala de grises"
+    ok "Zed: escala de grises y fuentes de Honey"
 }
 
 reset_zed() {
     [[ -f "$ZED_SETTINGS" ]] || return 0
-    sed -i '/^  "text_rendering_mode": "grayscale",$/d' "$ZED_SETTINGS"
-    ok "Zed: modo de texto por defecto"
+    # La linea sin marca es la que escribia la version anterior.
+    sed -i -e '/^  "[a-z_]*": "[^"]*", \/\/ honey$/d' -e '/^  "text_rendering_mode": "grayscale",$/d' \
+        -e 's/^  \/\/ honey-original //' -e 's/\("[a-z_]*font_family"[[:space:]]*:[[:space:]]*"[^"]*\) Honey Editor"/\1"/' "$ZED_SETTINGS"
+    [[ "${1:-}" == quiet ]] || ok "Zed: ajustes originales"
+}
+
+# Aplicaciones que ya usan el motor instalado (KDE, GTK): se les avisa de que la
+# sesion es oscura. El motor excluye navegadores y visores de documentos.
+LIGHT_TEXT_ENV="$CONFIG_HOME/environment.d/60-honey-light-text.conf"
+
+apply_light_text() {
+    local lib installed=/usr/local/lib64/libfreetype.so.6
+    mkdir -p "$(dirname "$LIGHT_TEXT_ENV")"
+    printf '# %s: texto claro sobre fondo oscuro\nHONEY_LIGHT_TEXT=1\n' "$MARKER" > "$LIGHT_TEXT_ENV"
+    ok "Escritorio: dilatacion para texto claro desde el proximo inicio de sesion"
+    [[ -f "$installed" ]] || installed="$(ldconfig -p | awk '/libfreetype\.so\.6 .*x86-64/ { print $NF; exit }')"
+    lib="$ROOT_DIR/target/release/libhoney_shim.so"
+    if [[ -f "$lib" ]] && ! grep -q HONEY_LIGHT_TEXT "$installed"; then
+        warn "El motor instalado es anterior a esta opcion; actualizalo con: sudo $ROOT_DIR/bin/honey install-system"
+    fi
+}
+
+reset_light_text() {
+    [[ -f "$LIGHT_TEXT_ENV" ]] || return 0
+    rm -f "$LIGHT_TEXT_ENV"
+    ok "Escritorio: dilatacion general desde el proximo inicio de sesion"
 }
 
 apply_flatpak_app() {
@@ -1545,7 +1626,8 @@ apply_flatpak_app() {
         return 1
     fi
     remember_original "$FLATPAK_OVERRIDES/$app" "flatpak-$app"
-    flatpak override --user --filesystem="$FLATPAK_LIB_DIR:ro" --env=LD_LIBRARY_PATH="$FLATPAK_LIB_DIR" "$app"
+    flatpak override --user --filesystem="$FLATPAK_LIB_DIR:ro" --env=LD_LIBRARY_PATH="$FLATPAK_LIB_DIR" \
+        --env=HONEY_LIGHT_TEXT=1 "$app"
     ok "Flatpak: $app usa Honey"
 }
 
@@ -1558,7 +1640,7 @@ reset_flatpak_app() {
 
 manage_apps() {
     local action="${1:-status}" what="${2:-all}" f failed=0
-    [[ "$what" =~ ^(all|chromium|zed|flatpak)$ ]] || die "Uso: honey apps [apply|reset|status] [chromium|zed|flatpak [APP...]]"
+    [[ "$what" =~ ^(all|chromium|zed|desktop|flatpak)$ ]] || die "Uso: honey apps [apply|reset|status] [chromium|zed|desktop|flatpak [APP...]]"
     shift $(($# < 2 ? $# : 2))
     local apps=("$@")
     case "$action" in
@@ -1566,6 +1648,7 @@ manage_apps() {
             ((${#apps[@]})) || apps=(org.kde.krita)
             [[ "$what" =~ ^(all|chromium)$ ]] && { apply_chromium_fonts || failed=1; }
             [[ "$what" =~ ^(all|zed)$ ]] && { apply_zed || failed=1; }
+            [[ "$what" =~ ^(all|desktop)$ ]] && { apply_light_text || failed=1; }
             if [[ "$what" =~ ^(all|flatpak)$ ]]; then
                 for f in "${apps[@]}"; do apply_flatpak_app "$f" || failed=1; done
             fi
@@ -1582,20 +1665,22 @@ manage_apps() {
             fi
             [[ "$what" =~ ^(all|chromium)$ ]] && reset_chromium_fonts
             [[ "$what" =~ ^(all|zed)$ ]] && reset_zed
+            [[ "$what" =~ ^(all|desktop)$ ]] && reset_light_text
             if [[ "$what" =~ ^(all|flatpak)$ ]]; then
                 for f in "${apps[@]}"; do reset_flatpak_app "$f"; done
             fi
             return 0
             ;;
         status)
-            if [[ -f "$CHROMIUM_FONTS_CONF" ]]; then printf 'chromium: activo (%s fuentes)\n' "$(find "$CHROMIUM_FONTS_DIR" -name '*.ttf' | wc -l)"; else printf 'chromium: inactivo\n'; fi
+            if [[ -f "$CHROMIUM_FONTS_CONF" ]]; then printf 'chromium: activo (%s fuentes)\n' "$(find "$CHROMIUM_FONTS_DIR/general" -name '*.ttf' | wc -l)"; else printf 'chromium: inactivo\n'; fi
             if grep -q '^  "text_rendering_mode": "grayscale"' "$ZED_SETTINGS" 2>/dev/null; then printf 'zed: escala de grises\n'; else printf 'zed: por defecto\n'; fi
+            if [[ -f "$LIGHT_TEXT_ENV" ]]; then printf 'escritorio: texto claro\n'; else printf 'escritorio: dilatacion general\n'; fi
             for f in "$FLATPAK_OVERRIDES"/*; do
                 grep -qF "LD_LIBRARY_PATH=$FLATPAK_LIB_DIR" "$f" 2>/dev/null && printf 'flatpak: %s usa Honey\n' "${f##*/}"
             done
             return 0
             ;;
-        *) die "Uso: honey apps [apply|reset|status] [chromium|zed|flatpak [APP...]]" ;;
+        *) die "Uso: honey apps [apply|reset|status] [chromium|zed|desktop|flatpak [APP...]]" ;;
     esac
 }
 

@@ -15,6 +15,7 @@ pub mod ttglyf;
 pub use dilation::{
     compute_dilation_factor, compute_dilation_factor_with_profile, compute_ink_energy, dilate_mask,
     font_dilation_px, DesktopProfile, QUARTZ_FONT_DILATION_MAX_PX, QUARTZ_FONT_DILATION_PER_EM,
+    QUARTZ_LIGHT_CODE_DILATION_PER_EM, QUARTZ_LIGHT_TEXT_DILATION_PER_EM,
 };
 pub use font::{count_faces, GlyphMetrics, HoneyFace, NamedInstance, VariationAxis};
 pub use gamma::{blend_glyph_buffer, blend_linear, linear_to_srgb, srgb_to_linear};

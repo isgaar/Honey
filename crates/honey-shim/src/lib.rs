@@ -12,7 +12,7 @@ mod kern;
 use honey_core::postscript::{self, PsEncoding, PsFont, PsGlyph, PathOp};
 use honey_core::ttglyf::{self, TtFace, VarState};
 use honey_core::{
-    font_dilation_px, DesktopProfile, HoneyFace, OutlineBuilder, PathRasterizer, Point,
+    font_dilation_px, QUARTZ_FONT_DILATION_PER_EM, QUARTZ_LIGHT_CODE_DILATION_PER_EM, QUARTZ_LIGHT_TEXT_DILATION_PER_EM, DesktopProfile, HoneyFace, OutlineBuilder, PathRasterizer, Point,
 };
 use std::ffi::{c_char, c_int, c_long, c_short, c_uchar, c_uint, c_ulong, c_ushort, c_void, CStr, CString};
 use std::fs;
@@ -43,6 +43,38 @@ fn get_active_profile() -> DesktopProfile {
             DesktopProfile::Standard
         }
     })
+}
+
+/// Programs whose text is mostly dark on a light page (browsers, office suites, document viewers).
+/// `HONEY_LIGHT_TEXT` is set for the whole session, but they keep the general dilation.
+const DOCUMENT_PROGRAMS: &[&str] = &[
+    "firefox", "firefox-bin", "librewolf", "zen", "zen-bin", "thunderbird", "thunderbird-bin", "epiphany",
+    "WebKitWebProcess", "soffice.bin", "okular", "evince", "papers", "xreader", "atril", "zathura", "gs",
+    "gimp", "inkscape", "scribus", "wps", "wpspdf", "et", "wpp", "DesktopEditors",
+];
+
+fn uses_light_text(requested: Option<&str>, program: &str) -> bool {
+    requested == Some("1") && !DOCUMENT_PROGRAMS.contains(&program)
+}
+
+/// Light text on a dark background was announced with `HONEY_LIGHT_TEXT=1`: the FreeType API never
+/// receives the colours.
+fn light_text_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let exe = fs::read_link("/proc/self/exe").unwrap_or_default();
+        let program = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        uses_light_text(std::env::var("HONEY_LIGHT_TEXT").ok().as_deref(), program)
+    })
+}
+
+/// How many times the general dilation a face gets.
+fn dilation_gain(light: bool, monospaced: bool) -> f32 {
+    match (light, monospaced) {
+        (false, _) => 1.0,
+        (true, false) => QUARTZ_LIGHT_TEXT_DILATION_PER_EM / QUARTZ_FONT_DILATION_PER_EM,
+        (true, true) => QUARTZ_LIGHT_CODE_DILATION_PER_EM / QUARTZ_FONT_DILATION_PER_EM,
+    }
 }
 
 extern "C" {
@@ -1999,13 +2031,15 @@ unsafe fn active_size(face: *mut FT_FaceRec) -> *mut FT_SizeRec {
 /// Font size assumed when none is known: the one the Quartz dilation is calibrated at.
 const DEFAULT_PX_SIZE: f32 = 16.0;
 
-/// Active font size of `face` in device pixels per em.
-unsafe fn face_px_size(face: *mut FT_FaceRec) -> f32 {
+/// Size that sets the dilation of `face`: its active font size in device pixels per em, enlarged
+/// by `dilation_gain`. The dilation is proportional to it, up to the same maximum.
+unsafe fn face_dilation_size(face: *mut FT_FaceRec) -> f32 {
     if (*face).internal.is_null() {
         return DEFAULT_PX_SIZE;
     }
     let y_scale = (*active_size(face)).metrics.y_scale;
-    ((*face).units_per_EM as f64 * y_scale as f64 / 65536.0 / 64.0) as f32
+    let px = ((*face).units_per_EM as f64 * y_scale as f64 / 65536.0 / 64.0) as f32;
+    px * dilation_gain(light_text_active(), (*face).face_flags & FT_FACE_FLAG_FIXED_WIDTH != 0)
 }
 
 unsafe fn apply_size_26_6(face: *mut FT_FaceRec, width_26_6: c_long, height_26_6: c_long) -> c_int {
@@ -2386,7 +2420,7 @@ pub unsafe extern "C" fn FT_Load_Glyph(
     }
 
     if !no_scale {
-        let _ = LAST_LOADED_PX.try_with(|px| px.set(face_px_size(face)));
+        let _ = LAST_LOADED_PX.try_with(|px| px.set(face_dilation_size(face)));
     }
 
     let s = &mut *slot;
@@ -2913,7 +2947,7 @@ pub extern "C" fn FT_Render_Glyph(slot: *mut FT_GlyphSlotRec, render_mode: c_uin
         let layout = BitmapLayout::from_render_mode(render_mode);
         // Quartz font smoothing (geometric dilation) for anti-aliased output; MONO stays exact.
         let dilate = layout != BitmapLayout::Mono;
-        let rendered = with_dilated_outline(&s.outline, face_px_size(face), dilate, |outline, units| {
+        let rendered = with_dilated_outline(&s.outline, face_dilation_size(face), dilate, |outline, units| {
             let (left, top, width, height) = outline_pixel_box(outline, units)?;
             let (bw, rows, pitch, pixel_mode, num_grays) = layout.geometry(width, height);
             // The slot owns a malloc'd buffer, like FreeType's FT_GLYPH_OWN_BITMAP: clients may
@@ -4054,7 +4088,7 @@ pub unsafe extern "C" fn FT_Get_Glyph(
             contours: cont_copy,
             flags: (*slot).outline.flags,
         },
-        px_size: if (*slot).face.is_null() { DEFAULT_PX_SIZE } else { face_px_size((*slot).face) },
+        px_size: if (*slot).face.is_null() { DEFAULT_PX_SIZE } else { face_dilation_size((*slot).face) },
     };
     *aglyph = new_glyph_object((*slot).library, og);
     if (*aglyph).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 }
@@ -6441,6 +6475,17 @@ mod tests {
             assert!((0.155..=0.167).contains(&gain), "ink gain {:.2}% (macOS: +16.06%)", gain * 100.0);
             FT_Done_Face(face);
         }
+    }
+
+    #[test]
+    fn light_text_only_where_announced_and_never_in_document_programs() {
+        assert!(uses_light_text(Some("1"), "dolphin"));
+        assert!(!uses_light_text(None, "dolphin"));
+        assert!(!uses_light_text(Some("0"), "dolphin"));
+        assert!(!uses_light_text(Some("1"), "zen"));
+        assert_eq!(dilation_gain(false, true), 1.0);
+        assert!((dilation_gain(true, false) - 1.5).abs() < 1e-6);
+        assert!((dilation_gain(true, true) - 2.0).abs() < 1e-6);
     }
 
     /// The dilation follows the font size on every render path, including glyph objects rendered

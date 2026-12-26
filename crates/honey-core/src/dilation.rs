@@ -26,6 +26,16 @@ pub enum DesktopProfile {
 /// which cannot be reproduced here: the FreeType API never receives the text colour.
 pub const QUARTZ_FONT_DILATION_PER_EM: f32 = 0.105 / 16.0;
 
+/// Shares for light text on a dark background, which macOS dilates more. Only usable where the
+/// background is known beforehand (`predilate`, `HONEY_LIGHT_TEXT` in the shim). Calibrated against a screenshot of Antigravity
+/// on macOS, in ink per character (em^2). Interface at 13 px: 0.127 there, 0.125 for Inter with this
+/// value and 0.117 with `QUARTZ_FONT_DILATION_PER_EM`. More than this closes the dot of the "i".
+pub const QUARTZ_LIGHT_TEXT_DILATION_PER_EM: f32 = 1.5 * QUARTZ_FONT_DILATION_PER_EM;
+
+/// Same for monospaced fonts. Code at 12 px: 0.170 for Menlo on macOS, 0.169 for DejaVu Sans Mono
+/// with this value and 0.155 with `QUARTZ_FONT_DILATION_PER_EM`.
+pub const QUARTZ_LIGHT_CODE_DILATION_PER_EM: f32 = 2.0 * QUARTZ_FONT_DILATION_PER_EM;
+
 /// Upper bound of the dilation, in device pixels per side (reached at about 46 px).
 pub const QUARTZ_FONT_DILATION_MAX_PX: f32 = 0.3;
 
