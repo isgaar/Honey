@@ -103,6 +103,8 @@ Row 9:  .   .   .  42 124  88  16   .   .   .
 ======================================================================
 ```
 
+> **Dato pendiente de verificar:** la matriz anterior suma 26.36 unidades (cobertura / 255), no 14.445, y el incremento coincide con el medido para Helvetica a 16 pt. No debe usarse para calibrar hasta repetir la medicion en macOS.
+
 ### Resultados Cuantitativos:
 - **Nivel 0 (Sin dilatacion):** Energia acumulada = $12.446\text{ unidades de tinta}$.
 - **Nivel 2 (Dilatacion estandar macOS):** Energia acumulada = $14.445\text{ unidades de tinta}$.

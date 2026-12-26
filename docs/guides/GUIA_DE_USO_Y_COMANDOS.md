@@ -51,7 +51,7 @@ Para estaciones de trabajo con **GNOME Desktop** (Fedora Workstation, Ubuntu, Ar
 ```bash
 ./bin/honey profile set gnome
 ```
-- Configura dilatacion compensada para el supersampling de Mutter.
+- Usa la misma dilatacion que el resto de perfiles, proporcional al tamano de fuente.
 - Asegura la alineacion de pitch divisible por 4 para Cairo y GSK.
 - Optimiza para Adwaita Sans y Cantarell.
 

@@ -76,7 +76,7 @@ En GNU/Linux y Wayland, el equivalente abierto a esta arquitectura es el protoco
 +---------------------------------------------------------------------------------------+
 ```
 
-Al sustituir `libfreetype.so.6` con [crates/honey-shim](../../crates/honey-shim), el proceso GPU de Chromium y Electron en Linux adopta de forma transparente la rasterizacion y dilatacion de Quartz, cerrando la brecha visual con macOS.
+Al sustituir `libfreetype.so.6` con [crates/honey-shim](../../crates/honey-shim), adoptan la rasterizacion y dilatacion de Quartz las aplicaciones que enlazan la FreeType del sistema (Qt, GTK, Firefox, Zen). Los binarios de Chromium que incluyen su propio motor de fuentes no la usan para el texto de las paginas: en Brave sobre Fedora 45, el ejecutable no depende de `libfreetype.so.6` y contiene Fontations y FreeType; Honey solo entra en el proceso a traves de otras bibliotecas. Las aplicaciones Electron deben comprobarse caso por caso.
 
 ---
 

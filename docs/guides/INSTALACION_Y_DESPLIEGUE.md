@@ -18,7 +18,7 @@ Este documento describe los metodos oficiales de instalacion, compilacion y desp
 Honey soporta dos modos de operacion segun el nivel de integracion deseado:
 
 ### Metodo 1: Reemplazo Nativo de Bajo Nivel a Nivel de Sistema (Recomendado)
-Sustituye binariamente la biblioteca compartida `libfreetype.so.6` en el sistema. Todas las aplicaciones graficas (GTK, Qt, Firefox, Chrome, Electron, LibreOffice) adoptan automaticamente el motor Honey con paridad Quartz.
+Sustituye binariamente la biblioteca compartida `libfreetype.so.6` en el sistema. Las aplicaciones que enlazan la FreeType del sistema (GTK, Qt, Firefox) adoptan automaticamente el motor Honey. Los navegadores Chromium y las aplicaciones Electron que incluyen su propio motor de fuentes no cambian.
 
 ```bash
 # 1. Clonar el repositorio

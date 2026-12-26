@@ -80,3 +80,10 @@ Este documento define la planificacion temporal, los hitos de verificacion y el 
   - Evidencias: [captura_gnome_text_editor_emoji.png](../issues/captura_gnome_text_editor_emoji.png), [captura_gnome_ajustes_libadwaita.png](../issues/captura_gnome_ajustes_libadwaita.png), [captura_gnome_epiphany_comparativa.png](../issues/captura_gnome_epiphany_comparativa.png), [captura_pango_especimen_comparativa.png](../issues/captura_pango_especimen_comparativa.png), [captura_emoji_colrv1_pango_comparativa.png](../issues/captura_emoji_colrv1_pango_comparativa.png), [captura_emoji_colrv1_qt_comparativa.png](../issues/captura_emoji_colrv1_qt_comparativa.png).
   - Superado: gestores de inicio de sesion SDDM (Breeze) y GDM 50 con Honey: greeter identico al de FreeType, journal sin diferencias, 0 volcados e inicio de sesion completo. Evidencias: [captura_sddm_freetype_vs_honey.png](../issues/captura_sddm_freetype_vs_honey.png), [captura_gdm_freetype_vs_honey.png](../issues/captura_gdm_freetype_vs_honey.png).
   - Pendiente: glifos de color en mapa de bits (`CBDT`, `sbix`) y SVG, deltas de variacion de las pinturas `Var*` de COLR v1, y capas COLR v0 compuestas por `FT_LOAD_COLOR`.
+
+- **Avance en equipo real (v0.8.0, en desarrollo):**
+  - Entorno: Fedora 45, KDE Plasma, Honey instalado como `libfreetype.so.6` de todo el sistema.
+  - Superado: dilatacion proporcional al tamano de fuente, dentro del rango de dos mediciones publicadas de CoreGraphics para texto negro. Evidencia: [captura_dilatacion_por_tamano_comparativa.png](../issues/captura_dilatacion_por_tamano_comparativa.png).
+  - Superado: fuentes Type 1 y compatibilidad con Ghostscript y poppler; el barrido de 461 archivos de fuentes pasa de 35 fallos a 0.
+  - Pendiente: validar CFF con clave CID con un documento real e imprimir en papel a traves de CUPS.
+  - Pendiente: macOS dilata mas el texto claro; la API de FreeType no informa del color.

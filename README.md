@@ -12,7 +12,7 @@ Motor de renderizado tipografico experimental para sistemas Unix y Linux, disena
 Sustituir de raiz el paradigma tradicional de renderizado (FreeType y ClearType) en el escritorio Linux:
 - **Universal Grayscale:** Antialiasing analitico en escala de grises ($R=G=B$ estricto). Eliminacion total de subpixel LCD y franjas cromaticas.
 - **Anti-Hinting:** Preservacion de curvas Bezier originales sin deformacion de cuadricula.
-- **Stem Darkening Optico:** Dilatacion optica calibrada (+13.4% a +16.0% de absorcion energetica de tinta) para compensar monitores de 96-144 DPI.
+- **Stem Darkening Optico:** Dilatacion optica proporcional al tamano de fuente, calibrada a 16 px (+13.4% a +16.0% de absorcion energetica de tinta) para compensar monitores de 96-144 DPI.
 - **Composicion en Gamma Lineal:** Mezcla fotometrica a $\gamma = 1.0$ mediante tablas LUT de alto rendimiento, evitando el adelgazamiento de fuentes en modo oscuro.
 
 ---

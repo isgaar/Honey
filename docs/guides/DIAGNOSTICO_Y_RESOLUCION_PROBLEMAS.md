@@ -67,3 +67,28 @@ Ejecuta la suite de paridad de caja delimitadora en [examples/test_comprehensive
 ./bin/honey test
 ```
 Confirma que el paso 11 reporte exactamente el tamano sin padding (ej. `13x18 px` en Adwaita Sans 24px) y que todas las 16 comprobaciones emitan `[PASS]`.
+
+---
+
+## 4. PDF con Texto en Blanco o Cierres de Ghostscript
+
+### Sintoma:
+Okular u otro visor basado en poppler muestra un PDF sin parte del texto, o `gs` termina con un fallo de segmentacion (miniaturas de PDF, conversion de PostScript).
+
+### Diagnostico:
+Las compilaciones de Honey anteriores al 26 de diciembre de 2026 no abrian fuentes Type 1 y liberaban los glifos de Ghostscript con un gestor de memoria distinto del suyo. Ambos fallos estan corregidos en la version 0.8.0 en desarrollo.
+
+### Verificacion:
+1. Comprueba si el documento usa fuentes Type 1:
+   ```bash
+   pdffonts documento.pdf
+   ```
+2. Actualiza e instala Honey, y reinicia la sesion para que las aplicaciones carguen la version nueva:
+   ```bash
+   cargo build --release --workspace
+   sudo ./bin/honey install-system
+   ```
+3. Si el problema continua, compara con la FreeType de la distribucion. Si con ella funciona, el fallo es de Honey:
+   ```bash
+   LD_LIBRARY_PATH=/usr/lib64 gs -q -dNOPAUSE -dBATCH -sDEVICE=nullpage documento.pdf
+   ```

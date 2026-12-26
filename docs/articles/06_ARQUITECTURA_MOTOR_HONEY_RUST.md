@@ -31,7 +31,7 @@ Honey/
 
 ## 2. Diseno de `honey-core`: El Motor Matematico
 
-El crate [crates/honey-core](../../crates/honey-core) contiene cuatro modulos ortogonales:
+El crate [crates/honey-core](../../crates/honey-core) contiene estos modulos principales:
 
 ```
 crates/honey-core/src/
@@ -39,7 +39,9 @@ crates/honey-core/src/
 ├── gamma.rs          # Linealizacion fotometrica y mezcla sRGB <-> Linear
 ├── dilation.rs       # Stem darkening mediante dilatacion morfologica
 ├── rasterizer.rs     # Rasterizador analitico de area continua
-└── font.rs           # Parser de fuentes TrueType/OpenType/TTC via ttf-parser
+├── font.rs           # Parser de fuentes TrueType/OpenType/TTC via ttf-parser
+├── ttglyf.rs         # Cargador de contornos TrueType y variaciones, como FreeType
+└── postscript.rs     # Conversion en memoria de Type 1 y CFF sin sfnt a OpenType/CFF
 ```
 
 ### 2.1 `gamma.rs`: Mezcla Fotometrica con Tablas LUT
@@ -62,12 +64,13 @@ pub fn blend_linear(text_srgb: u8, bg_srgb: u8, alpha_u8: u8) -> u8 {
 ```
 
 ### 2.2 `dilation.rs`: Dilatacion Geometrica de Quartz
-La ruta de produccion del shim reproduce `CGContextSetFontDilation`: antes de rasterizar, [quartz_dilated_points](../../crates/honey-shim/src/lib.rs#L73) desplaza cada borde del contorno hacia fuera una distancia constante en pixeles de dispositivo, [QUARTZ_FONT_DILATION_PX](../../crates/honey-core/src/dilation.rs#L24) $= 0.105$ px, mediante [offset_outline](../../crates/honey-shim/src/lib.rs#L2520) en coma flotante con uniones a inglete. El contorno dilatado se representa en unidades de 1/4096 px para que la distancia no se cuantice a 1/64 px en los bordes alineados a los ejes. Avances, metricas y dimensiones del glifo logico no cambian.
+La ruta de produccion del shim reproduce `CGContextSetFontDilation`: antes de rasterizar, [quartz_dilated_points](../../crates/honey-shim/src/lib.rs#L245) desplaza cada borde del contorno hacia fuera una distancia proporcional al tamano de fuente en pixeles de dispositivo, [QUARTZ_FONT_DILATION_PER_EM](../../crates/honey-core/src/dilation.rs) $= 0.105/16$ por em con tope de $0.3$ px ($0.105$ px a 16 px), mediante [offset_outline](../../crates/honey-shim/src/lib.rs#L3718) en coma flotante con uniones a inglete. El contorno dilatado se representa en unidades de 1/4096 px para que la distancia no se cuantice a 1/64 px en los bordes alineados a los ejes. Avances, metricas y dimensiones del glifo logico no cambian.
 - Calibracion: con el mismo motor con y sin dilatacion, la 'e' de 16 px gana +16.12% de energia de tinta (macOS Sequoia, Helvetica 16 pt: +16.06%).
+- Limite conocido: macOS dilata mas el texto claro que el oscuro. La API de FreeType no recibe el color, asi que Honey aplica siempre la medida del texto negro.
 - A diferencia de una ganancia sobre la cobertura, los pixeles de borde parciales se oscurecen en proporcion a la longitud del borde que atraviesan, no aparece halo claro y los contraformas pequenas no se cierran.
-- Todos los perfiles, `gnome` incluido, usan la misma distancia ([font_dilation_px](../../crates/honey-core/src/dilation.rs#L33)); el refuerzo de $1.15$ de GNOME se retiro en v0.8.0 porque GNOME 47+ ya no reescala el texto.
+- Todos los perfiles, `gnome` incluido, usan la misma regla ([font_dilation_px](../../crates/honey-core/src/dilation.rs#L38)); el refuerzo de $1.15$ de GNOME se retiro en v0.8.0 porque GNOME 47+ ya no reescala el texto.
 
-La funcion heredada [dilate_mask](../../crates/honey-core/src/dilation.rs#L73-L147) (kernel de 8 vecinos sobre la cobertura) se conserva solo para `honey-bench` y la exportacion `honey_dilate_mask`.
+La funcion heredada [dilate_mask](../../crates/honey-core/src/dilation.rs#L80) (kernel de 8 vecinos sobre la cobertura) se conserva solo para `honey-bench` y la exportacion `honey_dilate_mask`.
 
 ### 2.3 `rasterizer.rs`: Cobertura de Area Analitica Exacta
 Implementa [QuartzRasterizer](../../crates/honey-core/src/rasterizer.rs#L91):
@@ -75,6 +78,13 @@ Implementa [QuartzRasterizer](../../crates/honey-core/src/rasterizer.rs#L91):
 - Acumula area con signo por celda ([Accumulator](../../crates/honey-core/src/rasterizer.rs#L100)), sin supermuestreo por sub-scanlines: la cobertura de cada pixel es exacta para el contorno poligonal.
 - El shim acumula el contorno en streaming con [PathRasterizer](../../crates/honey-core/src/rasterizer.rs#L365), sin lista intermedia de segmentos ni asignaciones por glifo.
 - Aplica la regla de relleno no-cero (*Non-Zero Winding*), correcta para contornos solapados de fuentes variables.
+
+### 2.4 `postscript.rs`: Fuentes Type 1 y CFF sin Contenedor
+ttf-parser solo lee fuentes sfnt. [postscript.rs](../../crates/honey-core/src/postscript.rs) convierte en memoria los archivos Type 1 (PFA y PFB) y los CFF sueltos a OpenType/CFF al abrir la cara, de modo que el resto del motor los trata como cualquier otra fuente:
+- Descifra `eexec` y las charstrings, e interpreta `seac`, flex y Multiple Master.
+- Construye el cmap Unicode con la [Adobe Glyph List](../../crates/honey-core/data/glyphlist.txt) y conserva la codificacion Adobe propia de la fuente como segundo charmap.
+- `face->stream` sigue apuntando al archivo original, no a la fuente convertida.
+- Las fuentes CFF con clave CID se direccionan por CID. Esta ruta no se ha validado aun con un documento real.
 
 ---
 
@@ -110,6 +120,12 @@ pub struct FT_StreamRec {
 }
 ```
 Si el stream tiene un bufer en memoria (`base != null`), Honey lee directamente los bytes. Si opera por callback (`read.is_some()`), Honey invoca la funcion de I/O de Gecko secuencialmente, asegurando que paginas como WhatsApp Web carguen sus fuentes sin errores.
+
+### 3.3 Compatibilidad con Ghostscript
+Ghostscript usa tres partes de la ABI que los escritorios no ejercitan:
+- **Gestor de memoria propio:** crea la biblioteca con `FT_New_Library` y libera los `FT_Glyph` con su propio gestor, sin llamar a `FT_Done_Glyph`. Honey reserva esos objetos con el gestor recibido; usar otro provocaba un SIGSEGV.
+- **Interfaz incremental:** con `FT_PARAM_TAG_INCREMENTAL` el cliente entrega cada glifo bajo demanda (Type 1, Type 2 o TrueType) y puede sustituir su avance.
+- **`FT_LOAD_LINEAR_DESIGN`:** los avances lineales se devuelven en unidades de la fuente.
 
 ---
 
