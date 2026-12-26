@@ -15,23 +15,28 @@ pub enum DesktopProfile {
     Kde,
 }
 
-/// Quartz font smoothing as a geometric outline dilation, in device pixels per side.
+/// Quartz font smoothing as a geometric outline dilation: share of the font size (device pixels
+/// per em) by which every contour edge moves outwards, per side, for black text.
 ///
-/// CoreGraphics applies `CGContextSetFontDilation` in device space: every contour edge moves
-/// outwards by a constant distance before the coverage mask is computed. Partially covered edge
-/// pixels therefore gain an almost constant amount of coverage, while fully covered pixels and
-/// untouched background stay intact (no halo). Calibrated against the quartzFree measurement of
-/// Helvetica 'e' at 16 px on macOS Sequoia (doc 12): +16.06% ink energy with smoothing enabled.
-pub const QUARTZ_FONT_DILATION_PX: f32 = 0.105;
+/// CoreGraphics dilates the outline in device space before computing coverage, by a distance
+/// proportional to the font size and capped for large text. Calibrated so 16 px gives 0.105 px, the
+/// quartzFree measurement of Helvetica 'e' on macOS Sequoia (doc 12: +16.06% ink energy). It sits
+/// between two independent CoreGraphics measurements: 0.0117/2 per em (lapce/floem#1382, macOS
+/// 15.6) and 0.0067 per em (hal-c2/ljos-ui#1147). Both also find a larger share for light text,
+/// which cannot be reproduced here: the FreeType API never receives the text colour.
+pub const QUARTZ_FONT_DILATION_PER_EM: f32 = 0.105 / 16.0;
 
-/// Outline dilation (device pixels per side) for the active desktop profile.
+/// Upper bound of the dilation, in device pixels per side (reached at about 46 px).
+pub const QUARTZ_FONT_DILATION_MAX_PX: f32 = 0.3;
+
+/// Outline dilation (device pixels per side) for text of `px_size` device pixels per em.
 ///
 /// Every profile uses the macOS calibration. GNOME used to get a 1.15x boost to compensate Mutter's
 /// bilinear downsampling of 2x supersampled surfaces, but GNOME 47+ renders GTK 4 and Shell text
 /// directly at the (fractional) monitor scale, and at 100% nothing is resampled: the boost only
 /// moved GNOME away from macOS (+18.55% ink instead of +16.06%).
-pub fn font_dilation_px(_profile: DesktopProfile) -> f32 {
-    QUARTZ_FONT_DILATION_PX
+pub fn font_dilation_px(_profile: DesktopProfile, px_size: f32) -> f32 {
+    (px_size * QUARTZ_FONT_DILATION_PER_EM).clamp(0.0, QUARTZ_FONT_DILATION_MAX_PX)
 }
 
 /// Compute optical dilation factor based on typographic font size (pt).
@@ -185,6 +190,19 @@ mod tests {
             pct >= 4.0 && pct <= 18.0,
             "Expected +4% to +18% ink energy boost, got +{pct:.2}%"
         );
+    }
+
+    #[test]
+    fn test_font_dilation_follows_size() {
+        let d = |px| font_dilation_px(DesktopProfile::Standard, px);
+        assert!((d(16.0) - 0.105).abs() < 1e-6, "16 px calibration moved: {}", d(16.0));
+        // Published CoreGraphics measurements for black text, per side, before the cap.
+        for px in [9.0f32, 11.0, 13.0, 24.0, 32.0, 40.0] {
+            let (low, high) = (0.0117 / 2.0 * px, 0.0067 * px);
+            assert!((low..=high).contains(&d(px)), "{px} px: {} outside {low}..{high}", d(px));
+        }
+        assert_eq!(d(96.0), QUARTZ_FONT_DILATION_MAX_PX);
+        assert_eq!(d(0.0), 0.0);
     }
 
     #[test]

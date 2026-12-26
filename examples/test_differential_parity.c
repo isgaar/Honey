@@ -79,6 +79,9 @@ typedef struct {
     const char *(*Error_String)(FT_Error);
     FT_Error (*Get_MM_WeightVector)(FT_Face, FT_UInt *, FT_Fixed *);
     FT_Error (*Set_MM_WeightVector)(FT_Face, FT_UInt, FT_Fixed *);
+    FT_Error (*Load_Sfnt_Table)(FT_Face, FT_ULong, FT_Long, FT_Byte *, FT_ULong *);
+    FT_Error (*Reference_Face)(FT_Face);
+    FT_Error (*Set_MM_Design_Coordinates)(FT_Face, FT_UInt, FT_Long *);
     FT_Long (*Get_CMap_Format)(FT_CharMap);
     /* Color glyphs: cairo, Skia and Qt walk the COLR v1 paint graph themselves. */
     FT_Error (*Palette_Data_Get)(FT_Face, FT_Palette_Data *);
@@ -138,7 +141,7 @@ static void load_engine(Engine *e, const char *name, const char *path) {
     L(Glyph_StrokeBorder);
     *(void **)(&e->Glyph_Get_CBox_) = sym(e, "FT_Glyph_Get_CBox");
     L(New_Size); L(Activate_Size); L(Done_Size); L(Get_Advance); L(Get_Postscript_Name);
-    L(Get_Font_Format); L(Error_String); L(Get_MM_WeightVector); L(Set_MM_WeightVector);
+    L(Get_Font_Format); L(Error_String); L(Get_MM_WeightVector); L(Set_MM_WeightVector); L(Set_MM_Design_Coordinates); L(Load_Sfnt_Table); L(Reference_Face);
     L(Get_CMap_Format); L(Palette_Data_Get); L(Palette_Select); L(Get_Color_Glyph_Layer);
     L(Get_Color_Glyph_Paint); L(Get_Color_Glyph_ClipBox); L(Get_Paint_Layers);
     L(Get_Colorline_Stops); L(Get_Paint); L(Get_Kerning); L(MulFix); L(Get_First_Char); L(Get_Next_Char);
@@ -718,6 +721,24 @@ static void compare_sizes_and_advances(Engine *ref, Engine *hon, const char *pat
               (hon->Get_Advance(hf, 0xFFFF, FT_LOAD_NO_SCALE, &dummy) != 0),
           "Get_Advance invalid glyph index");
 
+    /* Whole font file (tag 0), as Gecko reads web fonts, and one table for comparison. */
+    FT_ULong tags[] = {0, FT_MAKE_TAG('h', 'e', 'a', 'd')};
+    for (int i = 0; i < 2; i++) {
+        FT_ULong rl = 0, hl = 0;
+        FT_Error re = ref->Load_Sfnt_Table(rf, tags[i], 0, NULL, &rl);
+        FT_Error he = hon->Load_Sfnt_Table(hf, tags[i], 0, NULL, &hl);
+        CHECK(re == he && rl == hl, "Load_Sfnt_Table size, tag %lx: %d/%lu vs %d/%lu", tags[i], re, rl, he, hl);
+        if (re || he || rl != hl) continue;
+        FT_Byte *rb = calloc(1, rl), *hb = calloc(1, rl);
+        re = ref->Load_Sfnt_Table(rf, tags[i], 0, rb, &rl);
+        he = hon->Load_Sfnt_Table(hf, tags[i], 0, hb, &hl);
+        CHECK(re == he && rl == hl && !memcmp(rb, hb, rl), "Load_Sfnt_Table bytes, tag %lx", tags[i]);
+        free(rb); free(hb);
+    }
+    /* A referenced face survives one FT_Done_Face. */
+    CHECK(hon->Reference_Face(hf) == 0 && hon->Done_Face(hf) == 0 && hon->Get_Char_Index(hf, 'A') == ref->Get_Char_Index(rf, 'A'),
+          "Reference_Face keeps the face alive");
+
     /* Ghostscript / ImageMagick entry points. */
     CHECK((ref->Error_String(6) == NULL) == (hon->Error_String(6) == NULL), "Error_String NULL-ness");
     FT_UInt rlen = 16, hlen = 16;
@@ -728,6 +749,8 @@ static void compare_sizes_and_advances(Engine *ref, Engine *hon, const char *pat
         CHECK(ref->Get_MM_WeightVector(rf, &rlen, wv) == hon->Get_MM_WeightVector(hf, &hlen, wv) && rlen == hlen,
               "Get_MM_WeightVector");
         CHECK(ref->Set_MM_WeightVector(rf, 2, wv) == hon->Set_MM_WeightVector(hf, 2, wv), "Set_MM_WeightVector");
+        CHECK(ref->Set_MM_Design_Coordinates(rf, 2, wv) == hon->Set_MM_Design_Coordinates(hf, 2, wv),
+              "Set_MM_Design_Coordinates");
     } else {
         CHECK(hon->Get_MM_WeightVector(hf, &hlen, wv) == FT_Err_Invalid_Argument && hlen == 16,
               "Get_MM_WeightVector on CFF");

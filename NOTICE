@@ -12,3 +12,6 @@ and validation rules of FreeType 2.14, used under the FreeType License (FTL):
 - FT_Stroker joins and borders (src/base/ftstroke.c)
 - FT_Request_Size metrics (src/base/ftobjs.c)
 - COLR / CPAL color glyph API (src/sfnt/ttcolr.c, src/sfnt/ttcpal.c)
+
+crates/honey-core/data/glyphlist.txt is the Adobe Glyph List, copyright (c) Adobe
+Systems Incorporated, distributed under the BSD 3-Clause License included in that file.

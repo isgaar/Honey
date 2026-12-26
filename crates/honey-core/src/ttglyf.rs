@@ -268,6 +268,9 @@ struct SubGlyph {
     yy: i64,
 }
 
+/// Client callback returning the raw `glyf` description of a glyph (incremental fonts).
+pub type GlyphSource<'a> = &'a dyn Fn(u32) -> Option<Vec<u8>>;
+
 /// Tables of one face, parsed once and shared by every glyph load.
 pub struct TtFace<'a> {
     glyf: &'a [u8],
@@ -310,9 +313,11 @@ struct ItemStore<'a> {
 
 impl<'a> TtFace<'a> {
     /// Collect the tables. `None` means the face has no TrueType outlines.
-    pub fn new<T: TableSource<'a>>(src: &T, num_glyphs: u32, num_axes: usize) -> Option<Self> {
-        let glyf = src.table(*b"glyf")?;
-        let loca = src.table(*b"loca")?;
+    /// With `incremental`, glyph data comes from the client and both tables may be missing.
+    pub fn new<T: TableSource<'a>>(src: &T, num_glyphs: u32, num_axes: usize, incremental: bool) -> Option<Self> {
+        let empty: Option<&'a [u8]> = if incremental { Some(&[]) } else { None };
+        let glyf = src.table(*b"glyf").or(empty)?;
+        let loca = src.table(*b"loca").or(empty)?;
         let head = src.table(*b"head")?;
         let long_loca = rd_i16(head, 50)? != 0;
         let hhea = src.table(*b"hhea")?;
@@ -399,8 +404,14 @@ impl<'a> TtFace<'a> {
 
     /// Load glyph `gid`. `scale` is `(x_scale, y_scale)` in 16.16, `None` for `FT_LOAD_NO_SCALE`.
     pub fn load(&self, gid: u32, scale: Option<(i64, i64)>, var: &mut VarState) -> Option<TtGlyph> {
+        self.load_from(gid, scale, var, None)
+    }
+
+    /// `load` reading every glyph description from `source` instead of the `glyf` table.
+    pub fn load_from(&self, gid: u32, scale: Option<(i64, i64)>, var: &mut VarState, source: Option<GlyphSource>) -> Option<TtGlyph> {
         let mut l = Loader {
             face: self,
+            source,
             scale,
             var,
             points: Vec::new(),
@@ -612,6 +623,7 @@ impl<'a> ItemStore<'a> {
 }
 
 struct Loader<'f, 'a, 'v> {
+    source: Option<GlyphSource<'f>>,
     face: &'f TtFace<'a>,
     scale: Option<(i64, i64)>,
     var: &'v mut VarState,
@@ -670,11 +682,20 @@ impl<'f, 'a, 'v> Loader<'f, 'a, 'v> {
     }
 
     fn load_glyph(&mut self, gid: u32, depth: u32) -> Option<()> {
-        if depth > 100 || gid >= self.face.num_glyphs {
+        if depth > 100 || (gid >= self.face.num_glyphs && self.source.is_none()) {
             return None;
         }
-        let (offset, len) = self.face.location(gid);
-        let glyf = self.face.glyf;
+        let supplied = match self.source {
+            Some(source) => Some(source(gid)?),
+            None => None,
+        };
+        let (glyf, offset, len) = match &supplied {
+            Some(data) => (&data[..], 0, data.len()),
+            None => {
+                let (offset, len) = self.face.location(gid);
+                (self.face.glyf, offset, len)
+            }
+        };
         if len > 0 {
             if len < 10 {
                 return None;

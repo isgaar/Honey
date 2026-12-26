@@ -9,6 +9,7 @@
 mod colr;
 mod kern;
 
+use honey_core::postscript::{self, PsEncoding, PsFont, PsGlyph, PathOp};
 use honey_core::ttglyf::{self, TtFace, VarState};
 use honey_core::{
     font_dilation_px, DesktopProfile, HoneyFace, OutlineBuilder, PathRasterizer, Point,
@@ -17,7 +18,7 @@ use std::ffi::{c_char, c_int, c_long, c_short, c_uchar, c_uint, c_ulong, c_ushor
 use std::fs;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 fn get_active_profile() -> DesktopProfile {
@@ -47,6 +48,7 @@ fn get_active_profile() -> DesktopProfile {
 extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
+    fn malloc(size: usize) -> *mut c_void;
 }
 
 /// Parsed face backing `ctx`, with its active variation coordinates applied.
@@ -92,7 +94,7 @@ unsafe fn ctx_tt<'a>(ctx: *mut FaceContext) -> Option<&'a TtFace<'static>> {
     if (*ctx).tt.is_none() {
         let hf = ctx_face(ctx)?;
         let num_axes = hf.variation_axes().len();
-        let tt = TtFace::new(hf, hf.number_of_glyphs() as u32, num_axes);
+        let tt = TtFace::new(hf, hf.number_of_glyphs() as u32, num_axes, (*ctx).incremental.is_some() && (*ctx).ps.is_none());
         (*ctx).tt = Some(tt);
     }
     (*ctx).tt.as_ref().and_then(|t| t.as_ref())
@@ -207,7 +209,8 @@ fn cff_is_cid(cff: &[u8]) -> bool {
 
 /// Copy of `outline` dilated outwards by the Quartz font smoothing distance (device space).
 ///
-/// Every edge moves out by `font_dilation_px` on each side, the way CoreGraphics applies
+/// `px_size` is the font size of the glyph in device pixels per em. Every edge moves out by
+/// `font_dilation_px` on each side, the way CoreGraphics applies
 /// `CGContextSetFontDilation`; advances and glyph metrics are untouched. Returns the new points
 /// in `DILATED_UNITS_PER_PX` units, to be used with the caller's tags/contours.
 /// Fixed-point resolution used for dilated outlines: 1/4096 px (26.6 coordinates shifted by 6),
@@ -217,10 +220,10 @@ const DILATED_UNITS_PER_PX: c_long = 4096;
 /// Run `f` on `outline` dilated for Quartz font smoothing (in `DILATED_UNITS_PER_PX` units,
 /// points in a reused per-thread buffer), or on the outline itself in 26.6 when `dilate` is
 /// false or the profile has no dilation.
-unsafe fn with_dilated_outline<R>(outline: &FT_Outline, dilate: bool, f: impl FnOnce(&FT_Outline, c_long) -> R) -> R {
+unsafe fn with_dilated_outline<R>(outline: &FT_Outline, px_size: f32, dilate: bool, f: impl FnOnce(&FT_Outline, c_long) -> R) -> R {
     let plain = FT_Outline { ..*outline };
     let n = outline.n_points.max(0) as usize;
-    let d = font_dilation_px(get_active_profile()) as f64 * DILATED_UNITS_PER_PX as f64;
+    let d = font_dilation_px(get_active_profile(), px_size) as f64 * DILATED_UNITS_PER_PX as f64;
     if !dilate || n == 0 || outline.points.is_null() || d <= 0.0 {
         return f(&plain, 64);
     }
@@ -239,12 +242,12 @@ unsafe fn with_dilated_outline<R>(outline: &FT_Outline, dilate: bool, f: impl Fn
     r
 }
 
-unsafe fn quartz_dilated_points(outline: &FT_Outline) -> Option<Vec<FT_Vector>> {
+unsafe fn quartz_dilated_points(outline: &FT_Outline, px_size: f32) -> Option<Vec<FT_Vector>> {
     let n = outline.n_points.max(0) as usize;
     if n == 0 || outline.points.is_null() {
         return None;
     }
-    let d = font_dilation_px(get_active_profile()) as f64 * DILATED_UNITS_PER_PX as f64;
+    let d = font_dilation_px(get_active_profile(), px_size) as f64 * DILATED_UNITS_PER_PX as f64;
     if d <= 0.0 {
         return None;
     }
@@ -278,6 +281,8 @@ pub const FT_LOAD_RENDER: c_int = 1 << 2;
 pub const FT_LOAD_NO_BITMAP: c_int = 1 << 3;
 pub const FT_LOAD_VERTICAL_LAYOUT: c_int = 1 << 4;
 pub const FT_LOAD_ADVANCE_ONLY: c_int = 1 << 8;
+/// linearHoriAdvance and linearVertAdvance in font units.
+pub const FT_LOAD_LINEAR_DESIGN: c_int = 1 << 13;
 
 pub const FT_KERNING_DEFAULT: c_uint = 0;
 pub const FT_KERNING_UNFITTED: c_uint = 1;
@@ -508,6 +513,9 @@ pub struct FT_BitmapGlyphRec {
 pub struct FT_OutlineGlyphRec {
     pub root: FT_GlyphRec,
     pub outline: FT_Outline,
+    /// Honey private, past the end of FreeType's struct (glyph objects are always allocated by the
+    /// library): font size the outline was loaded at, which sets its Quartz dilation.
+    px_size: f32,
 }
 
 #[repr(C)]
@@ -923,6 +931,14 @@ const EMPTY_CMAP_SLOT: u64 = u64::MAX;
 
 /// Internal state holding font bytes, metrics, and rasterization properties.
 pub struct FaceContext {
+    /// Present for Type 1 and bare CFF faces.
+    pub ps: Option<Box<PsFace>>,
+    /// Client that supplies the glyphs of an incremental font.
+    pub incremental: Option<FT_Incremental_InterfaceRec>,
+    /// Glyph name lookup of FT_Get_Name_Index, built on first use.
+    pub name_index: Option<std::collections::HashMap<String, c_uint>>,
+    /// Owners of the face: 1 when opened, plus one per FT_Reference_Face. FT_Done_Face frees at zero.
+    pub ref_count: AtomicUsize,
     /// Cached parse of `font_data` and the variation coordinates it was built with (`ctx_face`).
     /// Declared first so it is dropped before the bytes it borrows.
     pub parsed: Option<(HoneyFace<'static>, Vec<([u8; 4], f32)>)>,
@@ -1132,20 +1148,72 @@ pub extern "C" fn FT_Init_FreeType(alibrary: *mut *mut c_void) -> c_int {
         return 1;
     }
     unsafe {
-        *alibrary = 0xCAFE_BABE as *mut c_void;
+        *alibrary = DEFAULT_LIBRARY;
     }
     0
 }
 
 #[no_mangle]
 pub extern "C" fn FT_Done_FreeType(library: *mut c_void) -> c_int {
-    let _ = library;
+    if !library.is_null() && library != DEFAULT_LIBRARY {
+        drop(unsafe { Box::from_raw(library as *mut CustomLibrary) });
+    }
     0
 }
 
+/// Library handle returned by FT_Init_FreeType: no state, memory from malloc.
+const DEFAULT_LIBRARY: *mut c_void = 0xCAFE_BABE as *mut c_void;
+
+/// `FT_MemoryRec`: allocator supplied by the client.
+#[repr(C)]
+pub struct FT_MemoryRec {
+    pub user: *mut c_void,
+    pub alloc: Option<unsafe extern "C" fn(memory: *mut FT_MemoryRec, size: c_long) -> *mut c_void>,
+    pub free: Option<unsafe extern "C" fn(memory: *mut FT_MemoryRec, block: *mut c_void)>,
+    pub realloc: Option<unsafe extern "C" fn(memory: *mut FT_MemoryRec, cur_size: c_long, new_size: c_long, block: *mut c_void) -> *mut c_void>,
+}
+
+/// Library created by FT_New_Library.
+struct CustomLibrary {
+    memory: *mut FT_MemoryRec,
+}
+
+unsafe fn library_memory(library: *mut c_void) -> Option<*mut FT_MemoryRec> {
+    if library.is_null() || library == DEFAULT_LIBRARY {
+        return None;
+    }
+    Some((*(library as *const CustomLibrary)).memory).filter(|m| !m.is_null())
+}
+
+/// Allocate a glyph object with the allocator of its library. Clients that bring their own
+/// allocator release these records with it instead of calling FT_Done_Glyph (Ghostscript).
+unsafe fn new_glyph_object<T>(library: *mut c_void, value: T) -> *mut FT_GlyphRec {
+    let size = std::mem::size_of::<T>();
+    let block = match library_memory(library).and_then(|m| (*m).alloc.map(|alloc| (m, alloc))) {
+        Some((memory, alloc)) => alloc(memory, size as c_long),
+        None => malloc(size),
+    } as *mut T;
+    if !block.is_null() {
+        block.write(value);
+    }
+    block as *mut FT_GlyphRec
+}
+
+/// Release a record made by `new_glyph_object`. The records have no destructor.
+unsafe fn free_glyph_object(glyph: *mut FT_GlyphRec) {
+    match library_memory((*glyph).library).and_then(|m| (*m).free.map(|free| (m, free))) {
+        Some((memory, release)) => release(memory, glyph as *mut c_void),
+        None => free(glyph as *mut c_void),
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn FT_New_Library(_memory: *mut c_void, alibrary: *mut *mut c_void) -> c_int {
-    FT_Init_FreeType(alibrary)
+pub unsafe extern "C" fn FT_New_Library(memory: *mut FT_MemoryRec, alibrary: *mut *mut c_void) -> c_int {
+    if memory.is_null() || alibrary.is_null() {
+        return FT_ERR_INVALID_ARGUMENT;
+    }
+    *alibrary = Box::into_raw(Box::new(CustomLibrary { memory })) as *mut c_void;
+    0
 }
 
 #[no_mangle]
@@ -1177,13 +1245,12 @@ pub extern "C" fn FT_New_Memory_Face(
     face_index: c_long,
     aface: *mut *mut FT_FaceRec,
 ) -> c_int {
-    let _ = library;
     if file_base.is_null() || file_size <= 0 || aface.is_null() {
         return 1;
     }
 
     let font_bytes = FontData::Borrowed { ptr: file_base, len: file_size as usize };
-    init_face_from_bytes(font_bytes, face_index, aface)
+    init_face_from_bytes(library, font_bytes, face_index, None, aface)
 }
 
 #[no_mangle]
@@ -1193,7 +1260,6 @@ pub extern "C" fn FT_New_Face(
     face_index: c_long,
     aface: *mut *mut FT_FaceRec,
 ) -> c_int {
-    let _ = library;
     if filepathname.is_null() || aface.is_null() {
         return 1;
     }
@@ -1209,7 +1275,7 @@ pub extern "C" fn FT_New_Face(
         Err(_) => return 2, // Cannot open resource
     };
 
-    init_face_from_bytes(font_bytes, face_index, aface)
+    init_face_from_bytes(library, font_bytes, face_index, None, aface)
 }
 
 pub type FT_Stream_IoFunc = unsafe extern "C" fn(
@@ -1278,6 +1344,86 @@ unsafe fn read_stream_bytes(stream: *mut FT_StreamRec) -> Option<Vec<u8>> {
     None
 }
 
+/// `FT_Data`: bytes lent by the client.
+#[repr(C)]
+pub struct FT_Data {
+    pub pointer: *const c_uchar,
+    pub length: c_uint,
+}
+
+/// `FT_Incremental_MetricsRec`, in font units.
+#[repr(C)]
+pub struct FT_Incremental_MetricsRec {
+    pub bearing_x: c_long,
+    pub bearing_y: c_long,
+    pub advance: c_long,
+    pub advance_v: c_long,
+}
+
+#[repr(C)]
+pub struct FT_Incremental_FuncsRec {
+    pub get_glyph_data: Option<unsafe extern "C" fn(object: *mut c_void, glyph_index: c_uint, adata: *mut FT_Data) -> c_int>,
+    pub free_glyph_data: Option<unsafe extern "C" fn(object: *mut c_void, data: *mut FT_Data)>,
+    pub get_glyph_metrics: Option<
+        unsafe extern "C" fn(object: *mut c_void, glyph_index: c_uint, vertical: c_uchar, ametrics: *mut FT_Incremental_MetricsRec) -> c_int,
+    >,
+}
+
+/// Client interface of an incremental font: glyphs are supplied one by one (Ghostscript).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FT_Incremental_InterfaceRec {
+    pub funcs: *const FT_Incremental_FuncsRec,
+    pub object: *mut c_void,
+}
+
+#[repr(C)]
+pub struct FT_Parameter {
+    pub tag: c_ulong,
+    pub data: *mut c_void,
+}
+
+const FT_PARAM_TAG_INCREMENTAL: c_ulong = 0x696E_6372; // 'incr'
+
+unsafe fn incremental_interface(args: &FT_Open_Args) -> Option<FT_Incremental_InterfaceRec> {
+    if args.flags & FT_OPEN_PARAMS == 0 || args.params.is_null() || args.num_params <= 0 {
+        return None;
+    }
+    slice::from_raw_parts(args.params as *const FT_Parameter, args.num_params as usize)
+        .iter()
+        .find(|p| p.tag == FT_PARAM_TAG_INCREMENTAL && !p.data.is_null())
+        .map(|p| *(p.data as *const FT_Incremental_InterfaceRec))
+        .filter(|i| !i.funcs.is_null())
+}
+
+impl FT_Incremental_InterfaceRec {
+    /// Copy of the client's description of a glyph: `glyf` data or a decrypted charstring.
+    unsafe fn glyph_data(&self, glyph_index: c_uint) -> Option<Vec<u8>> {
+        let mut data = FT_Data { pointer: ptr::null(), length: 0 };
+        if ((*self.funcs).get_glyph_data?)(self.object, glyph_index, &mut data) != 0 {
+            return None;
+        }
+        let bytes = if data.pointer.is_null() {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(data.pointer, data.length as usize).to_vec()
+        };
+        if let Some(release) = (*self.funcs).free_glyph_data {
+            release(self.object, &mut data);
+        }
+        Some(bytes)
+    }
+
+    /// Advance width after the client's override, in font units.
+    unsafe fn advance(&self, glyph_index: c_uint, advance: c_long) -> c_long {
+        let mut metrics = FT_Incremental_MetricsRec { bearing_x: 0, bearing_y: 0, advance, advance_v: 0 };
+        match (*self.funcs).get_glyph_metrics {
+            Some(get) if get(self.object, glyph_index, 0, &mut metrics) == 0 => metrics.advance,
+            _ => advance,
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn FT_Open_Face(
     library: *mut c_void,
@@ -1288,15 +1434,17 @@ pub unsafe extern "C" fn FT_Open_Face(
     if args.is_null() || aface.is_null() {
         return 1;
     }
+    let incremental = incremental_interface(&*args);
     if ((*args).flags & FT_OPEN_MEMORY) != 0 && !(*args).memory_base.is_null() && (*args).memory_size > 0 {
-        return FT_New_Memory_Face(library, (*args).memory_base, (*args).memory_size, face_index, aface);
+        let bytes = FontData::Borrowed { ptr: (*args).memory_base, len: (*args).memory_size as usize };
+        return init_face_from_bytes(library, bytes, face_index, incremental, aface);
     }
     if ((*args).flags & FT_OPEN_PATHNAME) != 0 && !(*args).pathname.is_null() {
         return FT_New_Face(library, (*args).pathname, face_index, aface);
     }
     if ((*args).flags & FT_OPEN_STREAM) != 0 && !(*args).stream.is_null() {
         if let Some(bytes) = read_stream_bytes((*args).stream) {
-            return init_face_from_bytes(FontData::Owned(bytes), face_index, aface);
+            return init_face_from_bytes(library, FontData::Owned(bytes), face_index, incremental, aface);
         }
     }
     1
@@ -1312,11 +1460,42 @@ pub unsafe extern "C" fn FT_Attach_Stream(_face: *mut FT_FaceRec, _parameters: *
     0
 }
 
+/// State of a face opened from a Type 1 or bare CFF file. `font_data` holds the converted font.
+pub struct PsFace {
+    font: PsFont,
+    /// The file as given by the client, exposed as `face->stream`.
+    original: FontData,
+    /// Adobe charmap of the built-in encoding.
+    charmap: FT_CharMapRec,
+    /// version, Notice, FullName, FamilyName, Weight.
+    strings: [CString; 5],
+}
+
 fn init_face_from_bytes(
+    library: *mut c_void,
     font_bytes: FontData,
     face_index: c_long,
+    incremental: Option<FT_Incremental_InterfaceRec>,
     aface: *mut *mut FT_FaceRec,
 ) -> c_int {
+    // Type 1 and bare CFF files are converted to OpenType; everything below sees an sfnt font.
+    let (font_bytes, ps) = match postscript::convert(&font_bytes, incremental.is_some()) {
+        Some(mut font) => (FontData::Owned(std::mem::take(&mut font.sfnt)), Some((font, font_bytes))),
+        None => (font_bytes, None),
+    };
+    let ps = ps.map(|(font, original)| {
+        let i = &font.info;
+        let strings = [&i.version, &i.notice, &i.full_name, &i.family_name, &i.weight]
+            .map(|s| CString::new(s.as_str()).unwrap_or_default());
+        // T1_Open_Face: platform 7 (Adobe), encoding 0 standard, 2 custom, 3 Latin 1.
+        let (encoding, encoding_id) = match font.encoding {
+            Some(PsEncoding::Standard(_)) => (0x4144_4F42, 0), // 'ADOB'
+            Some(PsEncoding::Custom(_)) => (0x4144_4243, 2),   // 'ADBC'
+            _ => (0x6C61_7431, 3),                             // 'lat1'
+        };
+        let charmap = FT_CharMapRec { face: ptr::null_mut(), encoding, platform_id: 7, encoding_id };
+        Box::new(PsFace { font, original, charmap, strings })
+    });
     let total_faces = honey_core::count_faces(&font_bytes) as c_long;
 
     if face_index < 0 {
@@ -1438,6 +1617,7 @@ fn init_face_from_bytes(
         )
     };
 
+    let units_per_em = ps.as_ref().map_or(units_per_em, |ps| ps.font.upem);
     let upem = units_per_em.max(1) as f32;
     let initial_scale_16 = ((16.0 / upem) * 65536.0) as c_long;
 
@@ -1460,6 +1640,10 @@ fn init_face_from_bytes(
     let face_h = typo_asc - typo_desc + typo_gap;
 
     let mut context = Box::new(FaceContext {
+        ps,
+        incremental,
+        name_index: None,
+        ref_count: AtomicUsize::new(1),
         parsed: None,
         tt: None,
         var_state: VarState::default(),
@@ -1526,7 +1710,7 @@ fn init_face_from_bytes(
     });
 
     let slot = Box::new(FT_GlyphSlotRec {
-        library: 0xCAFE_BABE as *mut c_void,
+        library,
         face: ptr::null_mut(),
         next: ptr::null_mut(),
         glyph_index: 0,
@@ -1600,6 +1784,19 @@ fn init_face_from_bytes(
             computed_face_flags |= FT_FACE_FLAG_HINTER;
         }
     }
+    let mut num_glyphs = num_glyphs;
+    if let Some(ps) = &context.ps {
+        computed_face_flags &= !(FT_FACE_FLAG_SFNT | FT_FACE_FLAG_GLYPH_NAMES);
+        computed_face_flags |= FT_FACE_FLAG_HINTER;
+        match &ps.font.cid_to_gid {
+            // Glyphs of a bare CID-keyed CFF are addressed by CID.
+            Some(map) => {
+                computed_face_flags |= FT_FACE_FLAG_CID_KEYED;
+                num_glyphs = map.len() as c_long;
+            }
+            None => computed_face_flags |= FT_FACE_FLAG_GLYPH_NAMES,
+        }
+    }
     if is_mono {
         computed_face_flags |= FT_FACE_FLAG_FIXED_WIDTH;
     }
@@ -1642,7 +1839,15 @@ fn init_face_from_bytes(
     let style = CString::new(style_name).unwrap_or_else(|_| CString::new("Regular").unwrap()).into_raw();
     let slot_raw = Box::into_raw(slot);
 
-    context.charmaps_array.push(&mut context.charmap_obj as *mut FT_CharMapRec);
+    // A CID-keyed CFF has no charmap at all; other PostScript faces add their Adobe encoding.
+    let unicode_charmap = &mut context.charmap_obj as *mut FT_CharMapRec;
+    let is_cid = context.ps.as_ref().is_some_and(|ps| ps.font.cid_to_gid.is_some());
+    if !is_cid {
+        context.charmaps_array.push(unicode_charmap);
+        if let Some(ps) = &mut context.ps {
+            context.charmaps_array.push(&mut ps.charmap);
+        }
+    }
 
     let face = Box::new(FT_FaceRec {
         num_faces: total_faces,
@@ -1654,7 +1859,7 @@ fn init_face_from_bytes(
         style_name: style,
         num_fixed_sizes: 0,
         available_sizes: ptr::null_mut(),
-        num_charmaps: 1,
+        num_charmaps: context.charmaps_array.len() as c_int,
         charmaps: context.charmaps_array.as_mut_ptr(),
         generic: [0; 2],
         bbox: FT_BBox {
@@ -1673,7 +1878,7 @@ fn init_face_from_bytes(
         underline_thickness: context.post_table.as_ref().map(|p| p.underlineThickness).unwrap_or(50),
         glyph: slot_raw,
         size: &mut context.size_obj as *mut FT_SizeRec,
-        charmap: &mut context.charmap_obj as *mut FT_CharMapRec,
+        charmap: if is_cid { ptr::null_mut() } else { unicode_charmap },
         driver: ptr::null_mut(),
         memory: ptr::null_mut(),
         stream: ptr::null_mut(),
@@ -1690,8 +1895,15 @@ fn init_face_from_bytes(
         (*ctx).charmap_obj.face = face_raw;
         (*ctx).size_obj.face = face_raw;
         // font_data is never resized after this point, so the stream base stays valid.
-        (*ctx).stream.base = (*ctx).font_data.as_ptr() as *mut c_uchar;
-        (*ctx).stream.size = (&(*ctx).font_data).len() as c_ulong;
+        let file: &[u8] = match (*ctx).ps.as_mut() {
+            Some(ps) => {
+                ps.charmap.face = face_raw;
+                &ps.original
+            }
+            None => &(*ctx).font_data,
+        };
+        (*ctx).stream.base = file.as_ptr() as *mut c_uchar;
+        (*ctx).stream.size = file.len() as c_ulong;
         (*face_raw).stream = &mut (*ctx).stream as *mut FT_StreamRec as *mut c_void;
         if (*face_raw).face_flags & FT_FACE_FLAG_MULTIPLE_MASTERS != 0 {
             sync_var_state(ctx, None, ((*face_raw).face_index >> 16) > 0, false);
@@ -1704,7 +1916,10 @@ fn init_face_from_bytes(
 #[no_mangle]
 pub extern "C" fn FT_Reference_Face(face: *mut FT_FaceRec) -> c_int {
     if face.is_null() {
-        return 1;
+        return 0x23; // FT_Err_Invalid_Face_Handle
+    }
+    if let Some(ctx) = unsafe { ((*face).internal as *const FaceContext).as_ref() } {
+        ctx.ref_count.fetch_add(1, Ordering::Relaxed);
     }
     0
 }
@@ -1715,6 +1930,11 @@ pub extern "C" fn FT_Done_Face(face: *mut FT_FaceRec) -> c_int {
         return 1;
     }
     unsafe {
+        if let Some(ctx) = ((*face).internal as *const FaceContext).as_ref() {
+            if ctx.ref_count.fetch_sub(1, Ordering::AcqRel) > 1 {
+                return 0;
+            }
+        }
         let face_box = Box::from_raw(face);
         if !face_box.glyph.is_null() {
             slot_release_bitmap(&mut *face_box.glyph);
@@ -1774,6 +1994,18 @@ unsafe fn active_size(face: *mut FT_FaceRec) -> *mut FT_SizeRec {
     } else {
         s
     }
+}
+
+/// Font size assumed when none is known: the one the Quartz dilation is calibrated at.
+const DEFAULT_PX_SIZE: f32 = 16.0;
+
+/// Active font size of `face` in device pixels per em.
+unsafe fn face_px_size(face: *mut FT_FaceRec) -> f32 {
+    if (*face).internal.is_null() {
+        return DEFAULT_PX_SIZE;
+    }
+    let y_scale = (*active_size(face)).metrics.y_scale;
+    ((*face).units_per_EM as f64 * y_scale as f64 / 65536.0 / 64.0) as f32
 }
 
 unsafe fn apply_size_26_6(face: *mut FT_FaceRec, width_26_6: c_long, height_26_6: c_long) -> c_int {
@@ -1866,6 +2098,18 @@ pub extern "C" fn FT_Set_Char_Size(
     unsafe { apply_size_26_6(face, w.max(1), h.max(1)) }
 }
 
+/// Glyphs by character code when the active charmap is the built-in encoding of a PostScript face.
+unsafe fn adobe_codes<'a>(face: *const FT_FaceRec) -> Option<&'a [u16; 256]> {
+    let ps = (*(*face).internal).ps.as_ref()?;
+    if !ptr::eq((*face).charmap, &ps.charmap) {
+        return None;
+    }
+    match ps.font.encoding.as_ref()? {
+        PsEncoding::Standard(codes) | PsEncoding::Custom(codes) => Some(&*(&**codes as *const [u16; 256])),
+        PsEncoding::Latin1 => None,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn FT_Get_Char_Index(face: *mut FT_FaceRec, charcode: c_ulong) -> c_uint {
     if face.is_null() {
@@ -1875,6 +2119,9 @@ pub extern "C" fn FT_Get_Char_Index(face: *mut FT_FaceRec, charcode: c_ulong) ->
         let ctx = (*face).internal;
         if ctx.is_null() {
             return 0;
+        }
+        if let Some(codes) = adobe_codes(face) {
+            return codes.get(charcode as usize).copied().unwrap_or(0) as c_uint;
         }
         let code = charcode as u32;
         let cached = &(&(*ctx).cmap_cache)[code as usize % CMAP_CACHE_SIZE];
@@ -1931,6 +2178,14 @@ pub unsafe extern "C" fn FT_Get_Next_Char(
         }
         return 0;
     }
+    if let Some(codes) = adobe_codes(face) {
+        let next = (char_code as usize).saturating_add(1);
+        let found = codes.iter().enumerate().skip(next).find(|(_, &gid)| gid != 0);
+        if !agindex.is_null() {
+            *agindex = found.map_or(0, |(_, &gid)| gid as c_uint);
+        }
+        return found.map_or(0, |(code, _)| code as c_ulong);
+    }
     if (*ctx).char_map.is_none() {
         // One pass over the cmap instead of probing every code point up to U+10FFFF on each call
         // (that made a full `fc-cache -f` 7x slower than with FreeType).
@@ -1962,6 +2217,7 @@ pub const FT_RENDER_MODE_LIGHT: c_uint = 1;
 pub const FT_RENDER_MODE_MONO: c_uint = 2;
 pub const FT_RENDER_MODE_LCD: c_uint = 3;
 pub const FT_RENDER_MODE_LCD_V: c_uint = 4;
+const FT_OUTLINE_EVEN_ODD_FILL: c_int = 0x2;
 const FT_OUTLINE_REVERSE_FILL: c_int = 0x4;
 const FT_OUTLINE_HIGH_PRECISION: c_int = 0x100;
 /// FT_Outline.flags: a simple glyph declared overlapping contours (`OVERLAP_SIMPLE`).
@@ -1990,6 +2246,42 @@ unsafe fn slot_release_bitmap(s: &mut FT_GlyphSlotRec) {
 /// Largest bitmap edge Honey will rasterize (matches FreeType's 32767 coordinate limit headroom).
 const MAX_BITMAP_EDGE: c_long = 16384;
 
+/// Internal glyph of a client glyph index, which is a CID for bare CID-keyed CFF fonts.
+unsafe fn ps_glyph_index(ctx: *const FaceContext, index: c_uint) -> Option<c_uint> {
+    match (*ctx).ps.as_ref().and_then(|ps| ps.font.cid_to_gid.as_ref()) {
+        Some(map) => map.get(index as usize).filter(|&&gid| gid != 0xFFFF).map(|&gid| gid as c_uint),
+        None => Some(index),
+    }
+}
+
+/// Glyph of an incremental PostScript font. Accent components are requested by character code.
+unsafe fn incremental_ps_glyph(client: &FT_Incremental_InterfaceRec, ps: &PsFace, index: c_uint) -> Option<PsGlyph> {
+    let code = client.glyph_data(index)?;
+    ps.font.program.glyph(&code, &mut |c| client.glyph_data(c as c_uint))
+}
+
+fn draw_ps_glyph(glyph: &PsGlyph, out: &mut impl OutlineBuilder) {
+    let mut open = false;
+    for op in &glyph.ops {
+        match *op {
+            PathOp::Move(x, y) => {
+                if open {
+                    out.close();
+                }
+                open = true;
+                out.move_to(x as f32, y as f32);
+            }
+            PathOp::Line(x, y) => out.line_to(x as f32, y as f32),
+            PathOp::Curve(x1, y1, x2, y2, x, y) => {
+                out.curve_to(x1 as f32, y1 as f32, x2 as f32, y2 as f32, x as f32, y as f32)
+            }
+        }
+    }
+    if open {
+        out.close();
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn FT_Load_Glyph(
     face: *mut FT_FaceRec,
@@ -2007,9 +2299,21 @@ pub unsafe extern "C" fn FT_Load_Glyph(
     let Some(hf) = ctx_face(ctx) else {
         return FT_ERR_INVALID_HANDLE;
     };
-    if glyph_index as c_long >= (*face).num_glyphs {
+    let incremental = (*ctx).incremental;
+    if glyph_index as c_long >= (*face).num_glyphs && incremental.is_none() {
         return FT_ERR_INVALID_GLYPH_INDEX;
     }
+    let requested_index = glyph_index;
+    let Some(glyph_index) = ps_glyph_index(ctx, glyph_index) else {
+        return FT_ERR_INVALID_GLYPH_INDEX;
+    };
+    let supplied = match (&incremental, &(*ctx).ps) {
+        (Some(client), Some(ps)) => match incremental_ps_glyph(client, ps, glyph_index) {
+            Some(glyph) => Some(glyph),
+            None => return FT_ERR_INVALID_GLYPH_INDEX,
+        },
+        _ => None,
+    };
 
     let no_scale = (load_flags & FT_LOAD_NO_SCALE) != 0;
     let x_scale = (*active_size(face)).metrics.x_scale;
@@ -2025,7 +2329,16 @@ pub unsafe extern "C" fn FT_Load_Glyph(
     // from them match FreeType exactly; CFF/CFF2 outlines go through ttf-parser.
     let scale = if no_scale { None } else { Some((x_scale as i64, y_scale as i64)) };
     let tt_glyph = match ctx_tt(ctx) {
-        Some(tt) => tt.load(glyph_index, scale, &mut (*ctx).var_state),
+        Some(tt) => match &incremental {
+            Some(client) => {
+                let source = |gid| client.glyph_data(gid);
+                match tt.load_from(glyph_index, scale, &mut (*ctx).var_state, Some(&source)) {
+                    Some(glyph) => Some(glyph),
+                    None => return FT_ERR_INVALID_GLYPH_INDEX,
+                }
+            }
+            None => tt.load(glyph_index, scale, &mut (*ctx).var_state),
+        },
         None => None,
     };
     let has_cubics;
@@ -2052,7 +2365,14 @@ pub unsafe extern "C" fn FT_Load_Glyph(
             px_per_unit_y,
         );
         accum.cff = is_cff;
-        has_cubics = hf.outline_glyph(glyph_index, &mut accum).is_some() && accum.tags.contains(&2);
+        let drawn = match &supplied {
+            Some(glyph) => {
+                draw_ps_glyph(glyph, &mut accum);
+                true
+            }
+            None => hf.outline_glyph(glyph_index, &mut accum).is_some(),
+        };
+        has_cubics = drawn && accum.tags.contains(&2);
         accum.close();
         if is_cff && !no_scale {
             for p in &mut accum.points {
@@ -2065,8 +2385,12 @@ pub unsafe extern "C" fn FT_Load_Glyph(
         (*ctx).outline_contours = accum.contours;
     }
 
+    if !no_scale {
+        let _ = LAST_LOADED_PX.try_with(|px| px.set(face_px_size(face)));
+    }
+
     let s = &mut *slot;
-    s.glyph_index = glyph_index;
+    s.glyph_index = requested_index;
     s.format = FT_GLYPH_FORMAT_OUTLINE;
     s.outline.n_points = (*ctx).outline_points.len() as c_short;
     s.outline.n_contours = (*ctx).outline_contours.len() as c_short;
@@ -2093,14 +2417,27 @@ pub unsafe extern "C" fn FT_Load_Glyph(
     // TrueType: `loader->linear` and pp2.x - pp1.x (gvar/HVAR adjusted) as in ttgload.c.
     let adv_units = match &tt_glyph {
         Some(g) => g.linear as c_long,
+        None if supplied.is_some() => supplied.as_ref().map_or(0, |g| g.width.round() as c_long),
         None if is_cff => hmtx_advance_units(ctx, hf, glyph_index),
         None => hf.glyph_hor_advance(glyph_index).unwrap_or(0) as c_long,
+    };
+    // The client may replace the advance; the glyph's own phantom points then no longer apply.
+    let (adv_units, tt_glyph) = match &incremental {
+        Some(client) => {
+            let advance = client.advance(glyph_index, adv_units);
+            (advance, tt_glyph.filter(|_| advance == adv_units))
+        }
+        None => (adv_units, tt_glyph),
     };
     if no_scale {
         s.linearHoriAdvance = adv_units;
         s.advance = FT_Vector { x: tt_glyph.as_ref().map_or(adv_units, |g| g.hori_advance as c_long), y: 0 };
     } else {
-        s.linearHoriAdvance = ttglyf::mul_div(adv_units as i64, x_scale as i64, 64) as c_long;
+        s.linearHoriAdvance = if load_flags & FT_LOAD_LINEAR_DESIGN != 0 {
+            adv_units
+        } else {
+            ttglyf::mul_div(adv_units as i64, x_scale as i64, 64) as c_long
+        };
         s.advance = FT_Vector {
             x: tt_glyph.as_ref().map_or_else(|| ft_mul_fix(adv_units, x_scale), |g| g.hori_advance as c_long),
             y: 0,
@@ -2111,7 +2448,14 @@ pub unsafe extern "C" fn FT_Load_Glyph(
     } else {
         ft_mul_fix((*face).height as c_long, y_scale)
     };
-    s.linearVertAdvance = face_height << 10;
+    let type1 = (*ctx).ps.as_ref().is_some_and(|ps| ps.font.type1);
+    s.linearVertAdvance = if type1 && load_flags & FT_LOAD_VERTICAL_LAYOUT == 0 {
+        0 // t1gload.c: Type 1 fonts have no vertical metrics.
+    } else if load_flags & FT_LOAD_LINEAR_DESIGN != 0 {
+        (*face).height as c_long
+    } else {
+        face_height << 10
+    };
 
     // FT_Set_Transform applies to every subsequently loaded outline and its advance.
     if let Some(m) = (*ctx).transform_matrix {
@@ -2320,12 +2664,119 @@ unsafe fn rasterize_outline(
     Ok(mask)
 }
 
+/// Bi-level coverage (0 or 255) of an outline in 26.6 units, with the rules of FreeType's
+/// monochrome rasterizer: a pixel is set when its center is inside, and a stroke that passes
+/// between two centers still sets one pixel (drop-out control), so thin accents never vanish.
+unsafe fn mono_mask(outline: &FT_Outline, left: c_long, top: c_long, width: usize, height: usize) -> Result<Vec<u8>, c_int> {
+    type Pt = (f64, f64);
+    let px = |v: FT_Vector| -> Pt { (v.x as f64 / 64.0 - left as f64, top as f64 - v.y as f64 / 64.0) };
+    let mut segments: Vec<(Pt, Pt)> = Vec::new();
+    let mut last = (0.0, 0.0);
+    let error = walk_outline(outline, |op| {
+        let start = last;
+        // Curves become chords about a quarter pixel long.
+        let mut curve = |end: Pt, control_length: f64, at: &dyn Fn(f64) -> Pt| {
+            let steps = (control_length * 4.0).ceil().clamp(4.0, 256.0) as usize;
+            let mut from = last;
+            for i in 1..=steps {
+                let to = if i == steps { end } else { at(i as f64 / steps as f64) };
+                segments.push((from, to));
+                from = to;
+            }
+            last = end;
+        };
+        let dist = |a: Pt, b: Pt| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+        match op {
+            OutlineOp::Move(v) => last = px(v),
+            OutlineOp::Line(v) => {
+                segments.push((last, px(v)));
+                last = px(v);
+            }
+            OutlineOp::Conic(c, v) => {
+                let (c, v) = (px(c), px(v));
+                curve(v, dist(start, c) + dist(c, v), &|t| {
+                    let u = 1.0 - t;
+                    let f = |a: f64, b: f64, c: f64| u * u * a + 2.0 * u * t * b + t * t * c;
+                    (f(start.0, c.0, v.0), f(start.1, c.1, v.1))
+                });
+            }
+            OutlineOp::Cubic(c1, c2, v) => {
+                let (c1, c2, v) = (px(c1), px(c2), px(v));
+                curve(v, dist(start, c1) + dist(c1, c2) + dist(c2, v), &|t| {
+                    let u = 1.0 - t;
+                    let f = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                    (f(start.0, c1.0, c2.0, v.0), f(start.1, c1.1, c2.1, v.1))
+                });
+            }
+        }
+        0
+    });
+    if error != 0 {
+        return Err(error);
+    }
+
+    let even_odd = outline.flags & FT_OUTLINE_EVEN_ODD_FILL != 0;
+    let mut mask = vec![0u8; width * height];
+    // Rows first; columns then only recover strokes thinner than a pixel vertically.
+    for columns in [false, true] {
+        let (lines, length) = if columns { (width, height) } else { (height, width) };
+        let mut crossings: Vec<Vec<(f64, i32)>> = vec![Vec::new(); lines];
+        for &(a, b) in &segments {
+            let ((a0, a1), (b0, b1)) = if columns { (a, b) } else { ((a.1, a.0), (b.1, b.0)) };
+            let (low, high) = (a0.min(b0), a0.max(b0));
+            let first = (low - 0.5).ceil().max(0.0) as usize;
+            for (line, list) in crossings.iter_mut().enumerate().skip(first) {
+                let center = line as f64 + 0.5;
+                if center >= high {
+                    break;
+                }
+                list.push((a1 + (center - a0) * (b1 - a1) / (b0 - a0), if b0 > a0 { 1 } else { -1 }));
+            }
+        }
+        for (line, list) in crossings.iter_mut().enumerate() {
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let index = |i: usize| if columns { i * width + line } else { line * width + i };
+            let (mut winding, mut start) = (0, 0.0);
+            for &(x, direction) in list.iter() {
+                let before = winding;
+                winding += if even_odd { 1 - 2 * winding } else { direction };
+                if before == 0 {
+                    start = x;
+                }
+                if winding != 0 || before == 0 {
+                    continue;
+                }
+                // Pixels whose centers lie in [start, x].
+                let (first, end) = ((start - 0.5).ceil() as i64, (x - 0.5).floor() as i64);
+                if first <= end {
+                    if !columns {
+                        for i in first.max(0)..=end.min(length as i64 - 1) {
+                            mask[index(i as usize)] = 255;
+                        }
+                    }
+                } else {
+                    // Drop-out: the span lies between the centers of pixels `end` and `first`.
+                    let inside = |i: i64| (0..length as i64).contains(&i);
+                    if !(inside(end) && mask[index(end as usize)] != 0 || inside(first) && mask[index(first as usize)] != 0) {
+                        let nearest = (((start + x) / 2.0).floor() as i64).clamp(0, length as i64 - 1);
+                        mask[index(nearest as usize)] = 255;
+                    }
+                }
+            }
+        }
+    }
+    Ok(mask)
+}
+
 thread_local! {
     /// Per-thread accumulation buffer reused by every render, so the glyph cache hot path does
     /// not allocate beyond the client-owned bitmap.
     static RENDER_SCRATCH: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
     /// Per-thread buffer for the Quartz-dilated copy of the outline points.
     static DILATE_SCRATCH: std::cell::Cell<Vec<FT_Vector>> = const { std::cell::Cell::new(Vec::new()) };
+    /// Font size of the last scaled glyph loaded by this thread. FT_Outline_Get_Bitmap receives no
+    /// face; its clients (Skia, Gecko) call it on the slot outline right after FT_Load_Glyph.
+    static LAST_LOADED_PX: std::cell::Cell<f32> = const { std::cell::Cell::new(DEFAULT_PX_SIZE) };
 }
 
 /// `rasterize_outline` writing straight into `dst` (rows `pitch` bytes apart, pre-zeroed).
@@ -2462,7 +2913,7 @@ pub extern "C" fn FT_Render_Glyph(slot: *mut FT_GlyphSlotRec, render_mode: c_uin
         let layout = BitmapLayout::from_render_mode(render_mode);
         // Quartz font smoothing (geometric dilation) for anti-aliased output; MONO stays exact.
         let dilate = layout != BitmapLayout::Mono;
-        let rendered = with_dilated_outline(&s.outline, dilate, |outline, units| {
+        let rendered = with_dilated_outline(&s.outline, face_px_size(face), dilate, |outline, units| {
             let (left, top, width, height) = outline_pixel_box(outline, units)?;
             let (bw, rows, pitch, pixel_mode, num_grays) = layout.geometry(width, height);
             // The slot owns a malloc'd buffer, like FreeType's FT_GLYPH_OWN_BITMAP: clients may
@@ -2478,8 +2929,12 @@ pub extern "C" fn FT_Render_Glyph(slot: *mut FT_GlyphSlotRec, render_mode: c_uin
                     // Gray coverage is the final layout: rasterize straight into the slot bitmap.
                     rasterize_outline_into(outline, left, top, width, height, units, dst, pitch)
                 } else {
-                    rasterize_outline(outline, left, top, width, height, units)
-                        .map(|mask| encode_mask(layout, &mask, width, height, pitch, dst))
+                    let mask = if layout == BitmapLayout::Mono {
+                        mono_mask(outline, left, top, width, height)
+                    } else {
+                        rasterize_outline(outline, left, top, width, height, units)
+                    };
+                    mask.map(|mask| encode_mask(layout, &mask, width, height, pitch, dst))
                 };
                 if let Err(e) = res {
                     free(buffer as *mut c_void);
@@ -2519,20 +2974,39 @@ pub unsafe extern "C" fn FT_Load_Sfnt_Table(
     buffer: *mut c_uchar,
     length: *mut c_ulong,
 ) -> c_int {
-    if face.is_null() || length.is_null() {
-        return 1;
+    if face.is_null() {
+        return 0x23; // FT_Err_Invalid_Face_Handle
     }
     let ctx = (*face).internal;
     if ctx.is_null() {
         return 1;
     }
+    if (*ctx).ps.is_some() {
+        return 0x23; // The converted sfnt is internal: these faces have no tables.
+    }
+    // A NULL `length` asks for the whole table (ttload.c, tt_face_load_any).
+    let mut whole = c_ulong::MAX;
+    let length = if length.is_null() {
+        if buffer.is_null() {
+            return FT_ERR_INVALID_ARGUMENT;
+        }
+        &mut whole as *mut c_ulong
+    } else {
+        length
+    };
     let tag_u32 = tag as u32;
     let tag_bytes = tag_u32.to_be_bytes();
 
     if let Some(hf) = ctx_face(ctx) {
-        if let Some(table) = hf.table_data(tag_bytes) {
+        // Tag 0 is the whole font file: Gecko sends web fonts to its renderer this way.
+        let table = if tag_u32 == 0 {
+            Some(&(&(*(ctx as *const FaceContext)).font_data)[..])
+        } else {
+            hf.table_data(tag_bytes)
+        };
+        if let Some(table) = table {
             let table_len = table.len();
-            if buffer.is_null() {
+            if buffer.is_null() || *length == 0 {
                 *length = table_len as c_ulong;
                 return 0;
             }
@@ -2562,6 +3036,9 @@ pub unsafe extern "C" fn FT_Get_Sfnt_Table(face: *mut FT_FaceRec, tag: c_uint) -
         Some(c) => c,
         None => return ptr::null_mut(),
     };
+    if ctx.ps.is_some() {
+        return ptr::null_mut();
+    }
     match tag {
         FT_SFNT_HEAD => {
             if let Some(ref mut head) = ctx.head_table {
@@ -2641,6 +3118,16 @@ pub unsafe extern "C" fn FT_Select_Charmap(face: *mut FT_FaceRec, encoding: c_ui
     if ctx.is_null() {
         return 1;
     }
+    if (*ctx).ps.is_some() {
+        let maps = &(*ctx).charmaps_array;
+        return match maps.iter().find(|&&m| (*m).encoding == encoding) {
+            Some(&map) => {
+                (*face).charmap = map;
+                0
+            }
+            None => FT_ERR_INVALID_ARGUMENT,
+        };
+    }
     (*ctx).charmap_obj.encoding = encoding;
     (*face).charmap = &mut (*ctx).charmap_obj;
     0
@@ -2657,10 +3144,11 @@ pub unsafe extern "C" fn FT_Set_Charmap(face: *mut FT_FaceRec, charmap: *mut FT_
 
 #[no_mangle]
 pub unsafe extern "C" fn FT_Get_Charmap_Index(charmap: *mut FT_CharMapRec) -> c_int {
-    if charmap.is_null() {
+    if charmap.is_null() || (*charmap).face.is_null() || (*(*charmap).face).internal.is_null() {
         return -1;
     }
-    0
+    let maps = &(*(*(*charmap).face).internal).charmaps_array;
+    maps.iter().position(|&m| m == charmap).map_or(-1, |i| i as c_int)
 }
 
 #[no_mangle]
@@ -2757,7 +3245,10 @@ pub unsafe extern "C" fn FT_Get_Advance(
     // tt_get_advances / cff_get_advances: no fast retrieval for a named instance or a variation
     // until the face has used its HVAR table; FreeType then loads the glyph instead.
     let blended = (*ctx).var_state.non_default && !(*ctx).var_state.hvar_latched;
-    if advance_fast_only(flags) && !(blended && !vertical) {
+    if advance_fast_only(flags) && !(blended && !vertical) && (*ctx).incremental.is_none() {
+        let Some(gindex) = ps_glyph_index(ctx, gindex) else {
+            return FT_ERR_INVALID_GLYPH_INDEX;
+        };
         let units = if vertical {
             unscaled_advance(face, gindex, vertical)
         } else if (gindex as c_long) < (*face).num_glyphs {
@@ -2818,8 +3309,12 @@ pub unsafe extern "C" fn FT_Get_Advances(
 pub unsafe extern "C" fn FT_Get_Font_Format(face: *mut FT_FaceRec) -> *const c_char {
     static TRUETYPE: &[u8] = b"TrueType\0";
     static CFF: &[u8] = b"CFF\0";
+    static TYPE1: &[u8] = b"Type 1\0";
     if face.is_null() || (*face).internal.is_null() {
         return ptr::null();
+    }
+    if (*(*face).internal).ps.as_ref().is_some_and(|ps| ps.font.type1) {
+        return TYPE1.as_ptr() as *const c_char;
     }
     let is_cff = ctx_face((*face).internal)
         .is_some_and(|hf| hf.table_data(*b"CFF ").is_some() || hf.table_data(*b"CFF2").is_some());
@@ -2948,11 +3443,27 @@ pub unsafe extern "C" fn FT_Get_Glyph_Name(
 
 #[no_mangle]
 pub unsafe extern "C" fn FT_Get_Name_Index(
-    _face: *mut FT_FaceRec,
+    face: *mut FT_FaceRec,
     glyph_name: *const c_char,
 ) -> c_uint {
-    if glyph_name.is_null() {
+    if glyph_name.is_null() || face.is_null() || (*face).internal.is_null() {
         return 0;
+    }
+    if (*face).face_flags & FT_FACE_FLAG_GLYPH_NAMES != 0 {
+        let ctx = (*face).internal;
+        if (*ctx).name_index.is_none() {
+            let mut names = std::collections::HashMap::new();
+            if let Some(hf) = ctx_face(ctx) {
+                for gid in 0..hf.number_of_glyphs() as c_uint {
+                    if let Some(name) = hf.glyph_name(gid) {
+                        names.entry(name.to_string()).or_insert(gid);
+                    }
+                }
+            }
+            (*ctx).name_index = Some(names);
+        }
+        let name = CStr::from_ptr(glyph_name).to_string_lossy();
+        return (*ctx).name_index.as_ref().and_then(|n| n.get(name.as_ref())).copied().unwrap_or(0);
     }
     let c_str = CStr::from_ptr(glyph_name);
     if let Ok(s) = c_str.to_str() {
@@ -3368,12 +3879,17 @@ pub unsafe extern "C" fn FT_Outline_Get_Bitmap(
     if width as c_long > MAX_BITMAP_EDGE || rows as c_long > MAX_BITMAP_EDGE {
         return FT_ERR_RASTER_OVERFLOW;
     }
-    let mut dilated = if mono { None } else { quartz_dilated_points(&*outline) };
+    let mut dilated = if mono { None } else { quartz_dilated_points(&*outline, LAST_LOADED_PX.try_with(|px| px.get()).unwrap_or(DEFAULT_PX_SIZE)) };
     let (source, units) = match dilated.as_mut() {
         Some(p) => (FT_Outline { points: p.as_mut_ptr(), ..*outline }, DILATED_UNITS_PER_PX),
         None => (FT_Outline { ..*outline }, 64),
     };
-    let mask = match rasterize_outline(&source, 0, rows as c_long, width, rows, units) {
+    let mask = if mono {
+        mono_mask(&source, 0, rows as c_long, width, rows)
+    } else {
+        rasterize_outline(&source, 0, rows as c_long, width, rows, units)
+    };
+    let mask = match mask {
         Ok(m) => m,
         Err(e) => return e,
     };
@@ -3479,7 +3995,7 @@ pub unsafe extern "C" fn FT_Get_Glyph(
             ptr::null_mut()
         };
 
-        let bg = Box::new(FT_BitmapGlyphRec {
+        let bg = FT_BitmapGlyphRec {
             root: FT_GlyphRec {
                 library: (*slot).library,
                 clazz: ptr::null(),
@@ -3498,9 +4014,9 @@ pub unsafe extern "C" fn FT_Get_Glyph(
                 palette_mode: 0,
                 palette: ptr::null_mut(),
             },
-        });
-        *aglyph = Box::into_raw(bg) as *mut FT_GlyphRec;
-        return 0;
+        };
+        *aglyph = new_glyph_object((*slot).library, bg);
+        return if (*aglyph).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 };
     }
 
     let n_pts = (*slot).outline.n_points as usize;
@@ -3523,7 +4039,7 @@ pub unsafe extern "C" fn FT_Get_Glyph(
         (ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
     };
 
-    let og = Box::new(FT_OutlineGlyphRec {
+    let og = FT_OutlineGlyphRec {
         root: FT_GlyphRec {
             library: (*slot).library,
             clazz: ptr::null(),
@@ -3538,9 +4054,10 @@ pub unsafe extern "C" fn FT_Get_Glyph(
             contours: cont_copy,
             flags: (*slot).outline.flags,
         },
-    });
-    *aglyph = Box::into_raw(og) as *mut FT_GlyphRec;
-    0
+        px_size: if (*slot).face.is_null() { DEFAULT_PX_SIZE } else { face_px_size((*slot).face) },
+    };
+    *aglyph = new_glyph_object((*slot).library, og);
+    if (*aglyph).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 }
 }
 
 #[no_mangle]
@@ -3578,7 +4095,7 @@ pub unsafe extern "C" fn FT_Glyph_To_Bitmap(
     }
     let layout = BitmapLayout::from_render_mode(render_mode);
     let base = FT_Outline { points: points.as_mut_ptr(), ..og.outline };
-    let mut dilated = if layout == BitmapLayout::Mono { None } else { quartz_dilated_points(&base) };
+    let mut dilated = if layout == BitmapLayout::Mono { None } else { quartz_dilated_points(&base, og.px_size) };
     let (outline, units) = match dilated.as_mut() {
         Some(p) => (FT_Outline { points: p.as_mut_ptr(), ..base }, DILATED_UNITS_PER_PX),
         None => (base, 64),
@@ -3595,7 +4112,12 @@ pub unsafe extern "C" fn FT_Glyph_To_Bitmap(
         return 0x40; // FT_Err_Out_Of_Memory
     }
     if total > 0 {
-        let mask = match rasterize_outline(&outline, left, top, width, height, units) {
+        let mask = if layout == BitmapLayout::Mono {
+            mono_mask(&outline, left, top, width, height)
+        } else {
+            rasterize_outline(&outline, left, top, width, height, units)
+        };
+        let mask = match mask {
             Ok(m) => m,
             Err(e) => {
                 free(buf_ptr as *mut c_void);
@@ -3606,7 +4128,8 @@ pub unsafe extern "C" fn FT_Glyph_To_Bitmap(
         encode_mask(layout, &mask, width, height, pitch, dst);
     }
 
-    let bg = Box::new(FT_BitmapGlyphRec {
+    let library = (*glyph).library;
+    let bg = FT_BitmapGlyphRec {
         root: FT_GlyphRec {
             library: (*glyph).library,
             clazz: ptr::null(),
@@ -3625,13 +4148,13 @@ pub unsafe extern "C" fn FT_Glyph_To_Bitmap(
             palette_mode: 0,
             palette: ptr::null_mut(),
         },
-    });
+    };
 
     if destroy != 0 {
         FT_Done_Glyph(glyph);
     }
-    *the_glyph = Box::into_raw(bg) as *mut FT_GlyphRec;
-    0
+    *the_glyph = new_glyph_object(library, bg);
+    if (*the_glyph).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 }
 }
 
 #[no_mangle]
@@ -3645,7 +4168,7 @@ pub unsafe extern "C" fn FT_Done_Glyph(glyph: *mut FT_GlyphRec) {
             free((*bg).bitmap.buffer as *mut c_void);
             (*bg).bitmap.buffer = ptr::null_mut();
         }
-        let _ = Box::from_raw(bg);
+        free_glyph_object(glyph);
     } else {
         let og = glyph as *mut FT_OutlineGlyphRec;
         if !(*og).outline.points.is_null() {
@@ -3660,7 +4183,7 @@ pub unsafe extern "C" fn FT_Done_Glyph(glyph: *mut FT_GlyphRec) {
             free((*og).outline.contours as *mut c_void);
             (*og).outline.contours = ptr::null_mut();
         }
-        let _ = Box::from_raw(og);
+        free_glyph_object(glyph);
     }
 }
 
@@ -3693,8 +4216,8 @@ pub unsafe extern "C" fn FT_Glyph_Copy(
         let len = src.bitmap.rows as usize * src.bitmap.pitch.unsigned_abs() as usize;
         let mut copy: FT_BitmapGlyphRec = ptr::read(src);
         copy.bitmap.buffer = dup_c(src.bitmap.buffer as *const u8, len);
-        *target = Box::into_raw(Box::new(copy)) as *mut FT_GlyphRec;
-        return 0;
+        *target = new_glyph_object((*source).library, copy);
+        return if (*target).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 };
     }
     if (*source).format != FT_GLYPH_FORMAT_OUTLINE {
         return FT_ERR_INVALID_GLYPH_FORMAT;
@@ -3710,9 +4233,10 @@ pub unsafe extern "C" fn FT_Glyph_Copy(
             contours: dup_c(src.outline.contours as *const c_short, n_contours),
             ..src.outline
         },
+        px_size: src.px_size,
     };
-    *target = Box::into_raw(Box::new(copy)) as *mut FT_GlyphRec;
-    0
+    *target = new_glyph_object((*source).library, copy);
+    if (*target).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 }
 }
 
 #[no_mangle]
@@ -4501,6 +5025,21 @@ pub unsafe extern "C" fn FT_Set_MM_WeightVector(
     FT_ERR_INVALID_ARGUMENT
 }
 
+/// Design coordinates of Adobe Multiple Master Type 1 fonts only; TrueType and CFF variations go
+/// through FT_Set_Var_Design_Coordinates. QtWebEngine imports it and is linked with `-z now`, so
+/// the symbol must exist for its applications to start.
+#[no_mangle]
+pub unsafe extern "C" fn FT_Set_MM_Design_Coordinates(
+    face: *mut FT_FaceRec,
+    _num_coords: c_uint,
+    _coords: *const c_long,
+) -> c_int {
+    if face.is_null() {
+        return 0x23; // FT_Err_Invalid_Face_Handle
+    }
+    FT_ERR_INVALID_ARGUMENT
+}
+
 /// Format of the `cmap` subtable behind `charmap` (4, 12, ...), -1 when there is none. Honey's
 /// Unicode charmap reports its own platform/encoding record, falling back to the subtable that
 /// actually serves Unicode lookups.
@@ -5011,6 +5550,7 @@ unsafe fn glyph_stroke(
     if glyph.is_null() || (*glyph).format != FT_GLYPH_FORMAT_OUTLINE {
         return FT_ERR_INVALID_ARGUMENT;
     }
+    let px_size = (*(glyph as *mut FT_OutlineGlyphRec)).px_size;
     let source = &mut (*(glyph as *mut FT_OutlineGlyphRec)).outline;
     let error = FT_Stroker_ParseOutline(stroker, source, 0);
     if error != 0 {
@@ -5050,12 +5590,13 @@ unsafe fn glyph_stroke(
         };
         FT_Stroker_ExportBorder(stroker, idx, &mut out);
     }
-    let stroked = Box::new(FT_OutlineGlyphRec { root: ptr::read(&*glyph), outline: out });
+    let library = (*glyph).library;
+    let stroked = FT_OutlineGlyphRec { root: ptr::read(&*glyph), outline: out, px_size };
     if destroy != 0 {
         FT_Done_Glyph(glyph);
     }
-    *pglyph = Box::into_raw(stroked) as *mut FT_GlyphRec;
-    0
+    *pglyph = new_glyph_object(library, stroked);
+    if (*pglyph).is_null() { FT_ERR_OUT_OF_MEMORY } else { 0 }
 }
 
 #[no_mangle]
@@ -5420,6 +5961,22 @@ pub unsafe extern "C" fn FT_Get_PS_Font_Info(
     if face.is_null() || afont_info.is_null() {
         return 1;
     }
+    if let Some(ps) = (*face).internal.as_ref().and_then(|ctx| ctx.ps.as_ref()) {
+        let [version, notice, full_name, family_name, weight] = &ps.strings;
+        let i = &ps.font.info;
+        *afont_info = PS_FontInfoRec {
+            version: version.as_ptr() as *mut c_char,
+            notice: notice.as_ptr() as *mut c_char,
+            full_name: full_name.as_ptr() as *mut c_char,
+            family_name: family_name.as_ptr() as *mut c_char,
+            weight: weight.as_ptr() as *mut c_char,
+            italic_angle: i.italic_angle as c_long,
+            is_fixed_pitch: i.fixed_pitch as c_uchar,
+            underline_position: i.underline_position,
+            underline_thickness: i.underline_thickness as c_ushort,
+        };
+        return 0;
+    }
     (*afont_info).version = ptr::null_mut();
     (*afont_info).notice = ptr::null_mut();
     (*afont_info).full_name = (*face).family_name;
@@ -5685,7 +6242,7 @@ mod tests {
             assert_eq!((*slot_a).bitmap.pitch % 4, 0); // 4-byte aligned stride
 
             // Baseline consistency: the bitmap encloses the metrics box and the Quartz outline
-            // dilation (0.10 px per side) may add at most one pixel on each side.
+            // dilation (at most 0.3 px per side) may add at most one pixel on each side.
             let s = &*slot_a;
             let (mx0, my1) = (s.metrics.horiBearingX >> 6, s.metrics.horiBearingY >> 6);
             let (mw, mh) = (s.metrics.width >> 6, s.metrics.height >> 6);
@@ -5883,6 +6440,120 @@ mod tests {
             let gain = smooth as f64 / raw as f64 - 1.0;
             assert!((0.155..=0.167).contains(&gain), "ink gain {:.2}% (macOS: +16.06%)", gain * 100.0);
             FT_Done_Face(face);
+        }
+    }
+
+    /// The dilation follows the font size on every render path, including glyph objects rendered
+    /// after another size was loaded and outlines rendered without a face.
+    #[test]
+    fn test_dilation_uses_the_glyph_size_on_every_path() {
+        let path = "/usr/share/fonts/urw-base35/NimbusSans-Regular.otf";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("SKIPPED: {path} not installed, dilation paths not verified");
+            return;
+        }
+        let c_path = CString::new(path).unwrap();
+        let mut lib: *mut c_void = ptr::null_mut();
+        let mut face: *mut FT_FaceRec = ptr::null_mut();
+        unsafe fn pixels(b: &FT_Bitmap) -> Vec<u8> {
+            (0..b.rows as usize)
+                .flat_map(|y| slice::from_raw_parts(b.buffer.add(y * b.pitch as usize), b.width as usize).to_vec())
+                .collect()
+        }
+        unsafe {
+            assert_eq!(FT_Init_FreeType(&mut lib), 0);
+            assert_eq!(FT_New_Face(lib, c_path.as_ptr(), 0, &mut face), 0);
+            let gid = FT_Get_Char_Index(face, 'e' as c_ulong);
+            for px in [9u32, 11, 16, 24, 48] {
+                // Glyph object, copied, then another size is loaded before rendering it.
+                assert_eq!(FT_Set_Pixel_Sizes(face, 0, px), 0);
+                assert_eq!(FT_Load_Glyph(face, gid, FT_LOAD_NO_HINTING), 0);
+                let (mut glyph, mut copy) = (ptr::null_mut(), ptr::null_mut());
+                assert_eq!(FT_Get_Glyph((*face).glyph, &mut glyph), 0);
+                assert_eq!(FT_Glyph_Copy(glyph, &mut copy), 0);
+                assert_eq!(FT_Set_Pixel_Sizes(face, 0, 100), 0);
+                assert_eq!(FT_Load_Glyph(face, gid, FT_LOAD_NO_HINTING), 0);
+                assert_eq!(FT_Glyph_To_Bitmap(&mut copy, FT_RENDER_MODE_NORMAL, ptr::null_mut(), 1), 0);
+                let object = pixels(&(*(copy as *mut FT_BitmapGlyphRec)).bitmap);
+
+                // Glyph slot.
+                assert_eq!(FT_Set_Pixel_Sizes(face, 0, px), 0);
+                assert_eq!(FT_Load_Glyph(face, gid, FT_LOAD_NO_HINTING), 0);
+                let slot = &mut *(*face).glyph;
+                assert_eq!(FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL), 0);
+                let (w, h) = (slot.bitmap.width, slot.bitmap.rows);
+                let (left, bottom) = (slot.bitmap_left, slot.bitmap_top - h as c_int);
+                let rendered = pixels(&slot.bitmap);
+
+                // Bare outline into client memory (Skia, Gecko).
+                assert_eq!(FT_Load_Glyph(face, gid, FT_LOAD_NO_HINTING), 0);
+                FT_Outline_Translate(&mut slot.outline, -(left as c_long) * 64, -(bottom as c_long) * 64);
+                let mut buffer = vec![0u8; (w * h) as usize];
+                let target = FT_Bitmap {
+                    rows: h,
+                    width: w,
+                    pitch: w as c_int,
+                    buffer: buffer.as_mut_ptr(),
+                    num_grays: 256,
+                    pixel_mode: FT_PIXEL_MODE_GRAY,
+                    palette_mode: 0,
+                    palette: ptr::null_mut(),
+                };
+                assert_eq!(FT_Outline_Get_Bitmap(lib, &mut slot.outline, &target), 0);
+
+                assert_eq!(object, rendered, "glyph object differs from slot at {px} px");
+                assert_eq!(buffer, rendered, "bare outline differs from slot at {px} px");
+                FT_Done_Glyph(copy);
+                FT_Done_Glyph(glyph);
+            }
+            FT_Done_Face(face);
+        }
+    }
+
+    /// Type 1 faces: encoding, names, and glyph records allocated and released through the
+    /// client's own allocator, the contract Ghostscript relies on.
+    #[test]
+    fn test_type1_face_with_client_allocator() {
+        let path = "/usr/share/fonts/urw-base35/NimbusSans-Regular.t1";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("SKIPPED: {path} not installed, Type 1 support not verified");
+            return;
+        }
+        unsafe extern "C" fn alloc(memory: *mut FT_MemoryRec, size: c_long) -> *mut c_void {
+            *((*memory).user as *mut i32) += 1;
+            malloc(size as usize)
+        }
+        unsafe extern "C" fn release(memory: *mut FT_MemoryRec, block: *mut c_void) {
+            *((*memory).user as *mut i32) -= 1;
+            free(block)
+        }
+        let mut live = 0i32;
+        let mut memory =
+            FT_MemoryRec { user: &mut live as *mut i32 as *mut c_void, alloc: Some(alloc), free: Some(release), realloc: None };
+        let c_path = CString::new(path).unwrap();
+        let mut lib: *mut c_void = ptr::null_mut();
+        let mut face: *mut FT_FaceRec = ptr::null_mut();
+        unsafe {
+            assert_eq!(FT_New_Library(&mut memory, &mut lib), 0);
+            assert_eq!(FT_New_Face(lib, c_path.as_ptr(), 0, &mut face), 0);
+            assert_eq!(CStr::from_ptr(FT_Get_Font_Format(face)).to_bytes(), b"Type 1");
+            assert_eq!((*face).face_flags & FT_FACE_FLAG_SFNT, 0);
+            let by_name = FT_Get_Name_Index(face, c"eacute".as_ptr());
+            assert_ne!(by_name, 0);
+            assert_eq!(FT_Get_Char_Index(face, 0xE9), by_name);
+            assert_eq!(FT_Set_Pixel_Sizes(face, 0, 20), 0);
+            assert_eq!(FT_Load_Glyph(face, by_name, FT_LOAD_NO_HINTING), 0);
+            let (mut outline, mut bitmap) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(FT_Get_Glyph((*face).glyph, &mut outline), 0);
+            assert_eq!(FT_Glyph_Copy(outline, &mut bitmap), 0);
+            assert_eq!(FT_Glyph_To_Bitmap(&mut bitmap, FT_RENDER_MODE_MONO, ptr::null_mut(), 1), 0);
+            assert_eq!(*(memory.user as *const i32), 2);
+            assert!((*(bitmap as *mut FT_BitmapGlyphRec)).bitmap.rows > 10);
+            FT_Done_Glyph(outline);
+            FT_Done_Glyph(bitmap);
+            assert_eq!(*(memory.user as *const i32), 0);
+            FT_Done_Face(face);
+            FT_Done_Library(lib);
         }
     }
 }
